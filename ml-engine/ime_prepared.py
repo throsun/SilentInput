@@ -183,6 +183,30 @@ class Session(ime.Session):
         super().shutdown()
 
 
+def _windows_stdin(bridge):
+    """QSocketNotifier cannot watch stdin on Windows; pump lines via a thread."""
+    import queue, threading
+    lines = queue.Queue()
+    def reader():
+        try:
+            for raw in sys.stdin.buffer:
+                lines.put(raw.rstrip(b"\r\n"))
+        finally:
+            lines.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+    timer = ime.QTimer(bridge)
+    def drain():
+        while True:
+            try:
+                line = lines.get_nowait()
+            except queue.Empty:
+                return
+            if line is None:
+                bridge.shutdown(); return
+            bridge.feed_line(line)
+    timer.timeout.connect(drain); timer.start(20)
+
+
 def serve(*, loopback):
     os.umask(0o077)
     torch.set_num_threads(3)
@@ -190,8 +214,11 @@ def serve(*, loopback):
         torch.mps.set_per_process_memory_fraction(0.25)
     app = ime.QCoreApplication([])
     bridge = Session(loopback=loopback)
-    bridge.notifier = ime.QSocketNotifier(0, ime.QSocketNotifier.Type.Read)
-    bridge.notifier.activated.connect(bridge.read_commands)
+    if sys.platform == "win32":
+        _windows_stdin(bridge)
+    else:
+        bridge.notifier = ime.QSocketNotifier(0, ime.QSocketNotifier.Type.Read)
+        bridge.notifier.activated.connect(bridge.read_commands)
     return app.exec()
 
 

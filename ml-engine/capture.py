@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import queue
+import sys
 import threading
 import time
 
@@ -111,11 +112,14 @@ class Camera(Source):
 
     def capture(self):
         tracker = MouthTracker()
-        camera = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
+        backend = {"darwin": cv2.CAP_AVFOUNDATION, "win32": cv2.CAP_DSHOW}.get(
+            sys.platform, cv2.CAP_ANY
+        )
+        camera = cv2.VideoCapture(0, backend)
         previous = 0
         try:
             if not camera.isOpened():
-                raise RuntimeError("无法打开相机，请检查 macOS 的相机权限或使用本地视频")
+                raise RuntimeError("无法打开相机，请检查相机权限或改用本地视频")
             self.opened.emit("")
             while not self.isInterruptionRequested():
                 ok, image = camera.read()

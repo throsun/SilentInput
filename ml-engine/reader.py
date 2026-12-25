@@ -11,6 +11,7 @@ from causal_rank import MAX_CHARS, MAX_MASKS, SentenceScorer, context_batch
 from cnvsr import CNVSR, WIDTH
 from consensus import minimum_risk
 from motion_profile import observations
+from phonetic import syllable_unit
 from proposal import propose
 from setup_models import ASSETS, CAUSAL, CHECKPOINTS, MODEL, verified
 from spatial_prefix import crops
@@ -64,7 +65,8 @@ def select(paths, tokens, context, cancel=None):
 
 @torch.inference_mode()
 def visual(
-    model, mouth, cancel=None, *, profile=None, geometry=None, mode="full", seed=0
+    model, mouth, cancel=None, *, profile=None, geometry=None, mode="full", seed=0,
+    pinyin_strength=0.0
 ):
     """Native, wide and horizontally flipped tight crop. A missing motion profile means no adaptation."""
     if mouth.dtype != np.uint8 or not 1 <= len(mouth) <= 450:
@@ -86,6 +88,9 @@ def visual(
     logp = model._linear("ctc.ctc_lo", features).log_softmax(-1).cpu().numpy()
     if not np.isfinite(logp).all():
         raise ArithmeticError("Non-finite visual scores")
+    auxiliary = ()
+    if pinyin_strength > 0:
+        auxiliary = ((syllable_unit(logp, model.tokens), pinyin_strength),)
     paths = propose(
         model,
         logp,
@@ -94,6 +99,7 @@ def visual(
         weights=(0.30, 0.55, 0.12),
         cancel=cancel,
         incremental=True,
+        auxiliary=auxiliary,
     )
     if not paths or not paths[0].ids:
         return []

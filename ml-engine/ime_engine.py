@@ -392,6 +392,17 @@ class Session(QObject):
         if len(self.input) > 256:
             self.shutdown()
 
+    def feed_line(self, line):
+        """Process one already-delimited stdin line (Windows pump entry point)."""
+        try:
+            if len(line) > 256:
+                raise ValueError("size")
+            op, request = parse(line)
+        except (ValueError, TypeError, UnicodeError):
+            self.shutdown()
+            return
+        self.command(op, request)
+
     def shutdown(self):
         if self.exiting:
             return

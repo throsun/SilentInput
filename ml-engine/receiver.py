@@ -7,7 +7,9 @@ import asyncio
 import ipaddress
 import logging
 import secrets
+import socket
 import subprocess
+import sys
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -35,18 +37,26 @@ def _local(address: str) -> bool:
 
 
 def lan_ip() -> str | None:
-    """Resolve common macOS interfaces locally, without contacting a remote service."""
-    for interface in ("en0", "en1"):
-        try:
-            result = subprocess.run(
-                ["/usr/sbin/ipconfig", "getifaddr", interface],
-                capture_output=True, text=True, timeout=1, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        address = result.stdout.strip()
-        if result.returncode == 0 and _local(address):
-            return address
+    """Resolve a private LAN IPv4 locally, without contacting a remote service."""
+    if sys.platform == "darwin":
+        for interface in ("en0", "en1"):
+            try:
+                result = subprocess.run(
+                    ["/usr/sbin/ipconfig", "getifaddr", interface],
+                    capture_output=True, text=True, timeout=1, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            address = result.stdout.strip()
+            if result.returncode == 0 and _local(address):
+                return address
+        return None
+    try:
+        for address in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if _local(address):
+                return address
+    except OSError:
+        pass
     return None
 
 

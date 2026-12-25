@@ -7,6 +7,7 @@ The attention decoder always sees its actual character prefix.
 """
 
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -30,6 +31,21 @@ def _readings(characters: tuple[str, ...]) -> np.ndarray:
 
 def _sum_by_reading(probabilities: np.ndarray, readings: np.ndarray) -> np.ndarray:
     return np.stack([np.bincount(readings, weights=row) for row in probabilities])
+
+
+def syllable_unit(logp: np.ndarray, tokens: list[str]) -> SimpleNamespace:
+    """Syllable-level CTC stream from the same character log probabilities.
+    Column 0 blank; columns 1..S untoned readings; mapping links each char
+    (0-based over tokens[2:eos]) to its 1-based reading column (proposal._pools layout)."""
+    eos = len(tokens) - 1
+    readings = _readings(tuple(tokens[2:eos]))
+    size = int(readings.max()) + 1
+    mass = np.exp(logp[:, 2:eos].astype(np.float64))
+    syllable = np.stack([np.bincount(readings, weights=row, minlength=size) for row in mass])
+    with np.errstate(divide="ignore"):
+        syllable_log = np.log(syllable)
+    values = np.column_stack([logp[:, 0].astype(np.float64), syllable_log])
+    return SimpleNamespace(logp=values, mapping=(readings + 1).astype(np.int64))
 
 
 def _members(readings: np.ndarray) -> np.ndarray:

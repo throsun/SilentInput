@@ -1,0 +1,76 @@
+import argparse, json, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+import engine_path  # noqa
+from engine_path import DATA, HERE
+import optimize, preprocess, reader
+from prior import NGramPrior
+HTML = HERE / "webui.html"; PRIOR_PATH = DATA / "prior" / "zh.ngram.json.gz"
+LOCK = threading.Lock(); STATE = {}
+
+
+def recognize(data, params):
+    config = params.get("config", ["prior"])[0]
+    strength = float(params.get("pinyin", ["0.5"])[0]); weight = float(params.get("weight", ["0.5"])[0])
+    tmp = tempfile.NamedTemporaryFile(suffix=".webm", delete=False)
+    try:
+        tmp.write(data); tmp.close(); start = time.perf_counter()
+        mouth = preprocess.video_mouth(Path(tmp.name))
+        model, lm, prior = STATE["model"], STATE["lm"], STATE["prior"]
+        if config == "visual": choices, pool, used = reader.read(model, mouth, None)
+        elif config == "qwen3": choices, pool, used = reader.read(model, mouth, lm)
+        elif config == "pinyin": choices, pool, used = optimize.read(model, mouth, None, pinyin_strength=strength)
+        elif config == "prior": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight)
+        elif config == "prior_pinyin": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength)
+        elif config == "prior_homophone": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, homophone=True)
+        elif config == "prior_full": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength, homophone=True)
+        else: return {"error": f"unknown config {config}"}
+        return {"choices": choices, "pool": pool, "used": used, "frames": int(mouth.shape[0]), "ms": round((time.perf_counter()-start)*1000)}
+    except Exception as exc: return {"error": str(exc)}
+    finally: Path(tmp.name).unlink(missing_ok=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, body, kind="application/json; charset=utf-8"):
+        payload = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"): self._send(200, HTML.read_bytes(), "text/html; charset=utf-8")
+        elif path == "/status": self._send(200, {"device": str(STATE["model"].device), "lm": STATE["lm"] is not None, "prior": STATE["prior"] is not None})
+        else: self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/recognize": self._send(404, {"error": "not found"}); return
+        length = int(self.headers.get("Content-Length", 0))
+        if not 0 < length <= 60_000_000: self._send(400, {"error": "clip size invalid"}); return
+        data = self.rfile.read(length); params = parse_qs(urlparse(self.path).query)
+        with LOCK: result = recognize(data, params)
+        self._send(200, result)
+
+    def log_message(self, *a): pass
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = False   # Windows: 避免 SO_REUSEADDR 双重绑定抢连接
+    daemon_threads = True
+
+
+def main():
+    cli = argparse.ArgumentParser(); cli.add_argument("--port", type=int, default=8000); cli.add_argument("--with-qwen", action="store_true")
+    args = cli.parse_args()
+    model, lm = reader.load("cpu")
+    if not args.with_qwen: lm = None
+    prior = NGramPrior.load(PRIOR_PATH) if PRIOR_PATH.is_file() else None
+    STATE.update(model=model, lm=lm, prior=prior)
+    try: server = Server(("127.0.0.1", args.port), Handler)
+    except OSError as exc: raise SystemExit(f"端口 {args.port} 不可用（{exc}），换 --port 17890")
+    print(f"打开 http://127.0.0.1:{args.port}", flush=True)
+    try: server.serve_forever()
+    except KeyboardInterrupt: server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
