@@ -28,15 +28,28 @@ def forward_logp(model, mouth):
 def load_pairs(folder, model):
     spec = json.loads((folder / "score.json").read_text(encoding="utf-8"))
     lookup = {c: i for i, c in enumerate(model.tokens) if 2 <= i < len(model.tokens) - 1}
+    cache_index = DATA / "cache" / folder.name / "index.json"
+    cache = {}
+    if cache_index.is_file():
+        from pathlib import Path as _P
+        for r in json.loads(cache_index.read_text(encoding="utf-8")):
+            cache[r["file"]] = _P(r["npy"])
     pairs = []
     for take in spec["takes"]:
         label = take["text"]
         if any(c not in lookup for c in label): continue
-        mouth = preprocess.video_mouth(folder / take["file"])
+        npy = cache.get(take["file"])
+        # 缓存命中时只存路径，训练时按需 np.load（避免 500+ 段口型常驻内存）
+        source = npy if npy is not None and npy.is_file() else preprocess.video_mouth(folder / take["file"])
+        length = int(np.load(npy, mmap_mode="r").shape[0]) if isinstance(source, Path) else len(source)
         target = torch.tensor([lookup[c] for c in label], dtype=torch.long)
-        if len(target) > len(mouth): continue
-        pairs.append((mouth, target, label))
+        if len(target) > length: continue
+        pairs.append((source, target, label))
     return pairs
+
+
+def _mouth(source):
+    return source if isinstance(source, np.ndarray) else np.load(source)
 
 
 def load_visual(device="cpu", path=None):
@@ -74,7 +87,8 @@ def main():
     for epoch in range(args.epochs):
         order = np.random.default_rng(epoch).permutation(len(pairs)); total = 0.0
         for i in order:
-            mouth, target, _ = pairs[i]
+            source, target, _ = pairs[i]
+            mouth = _mouth(source)
             optimizer.zero_grad(set_to_none=True)
             logp = forward_logp(model, mouth)
             loss = F.ctc_loss(logp, target, torch.tensor(len(logp)), torch.tensor(len(target)))

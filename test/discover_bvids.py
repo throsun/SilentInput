@@ -56,17 +56,24 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--seeds", nargs="+", default=SEEDS)
     cli.add_argument("--depth", type=int, default=2)
+    cli.add_argument("--max-expand", type=int, default=90)
     cli.add_argument("--sleep", type=float, default=0.35)
     args = cli.parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    graph_path = OUT_DIR / "related_graph.json"
     known = {}
+    if graph_path.is_file():
+        for m in json.loads(graph_path.read_text(encoding="utf-8")):
+            known[m["bvid"]] = m
     queue = deque((b, 0) for b in args.seeds)
     expanded = set()
-    while queue:
+    count = 0
+    while queue and count < args.max_expand:
         bvid, depth = queue.popleft()
         if bvid in expanded or depth > args.depth:
             continue
         expanded.add(bvid)
+        count += 1
         try:
             if bvid not in known:
                 d = get_json(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}")
@@ -83,17 +90,24 @@ def main():
                 if not rid:
                     continue
                 if rid not in known:
-                    known[rid] = meta_from_related(v); added += 1
+                    m = meta_from_related(v)
+                    m["score"] = score(m)
+                    known[rid] = m; added += 1
                 if depth + 1 <= args.depth and v.get("duration", 0) <= 1800:
-                    queue.append((rid, depth + 1))
-            print(f"[{len(expanded)}] {bvid} -> {len(d.get('data') or [])} related, +{added} new, queue={len(queue)}", flush=True)
+                    m = known[rid]
+                    if depth + 1 == 1 or (m.get("score", 0) >= 1 and v.get("duration", 0) >= 60):
+                        queue.append((rid, depth + 1))
+            print(f"[{count}] d{depth} {bvid} -> {len(d.get('data') or [])} related, +{added} new, queue={len(queue)}", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"ERR {bvid}: {exc}", flush=True)
+        if count % 5 == 0:
+            items = sorted(known.values(), key=lambda m: (-m.get("score", 0), -(m.get("views") or 0)))
+            graph_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
     for m in known.values():
         m["score"] = score(m)
     items = sorted(known.values(), key=lambda m: (-m["score"], -(m.get("views") or 0)))
-    (OUT_DIR / "related_graph.json").write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"total {len(items)} videos -> {OUT_DIR / 'related_graph.json'}", flush=True)
+    graph_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"total {len(items)} videos -> {graph_path}", flush=True)
 
 
 if __name__ == "__main__":

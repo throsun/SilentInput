@@ -1,6 +1,7 @@
 import argparse, json, re, sys
 from pathlib import Path
 from time import perf_counter
+import numpy as np
 import engine_path  # noqa
 from engine_path import DATA, REPO
 sys.path.insert(0, str(REPO / "research"))
@@ -42,17 +43,25 @@ def main():
     cli.add_argument("--device", default="cpu")
     cli.add_argument("--gamma", type=float, default=2.0)
     cli.add_argument("--adapt", action="store_true")
+    cli.add_argument("--adapt-path", type=Path, default=None)
+    cli.add_argument("--use-cache", action="store_true")
     cli.add_argument("--limit", type=int, default=0)
     args = cli.parse_args()
     panel = list(load_panel(args.folder))
     if args.limit: panel = panel[: args.limit]
     configs = [c.strip() for c in args.configs.split(",") if c.strip()]
-    model, lm = finetune.load_adapted(args.device) if args.adapt else reader.load(args.device)
+    model, lm = finetune.load_adapted(args.device, args.adapt_path or finetune.ADAPT) if args.adapt else reader.load(args.device)
     prior = NGramPrior.load(args.prior) if args.prior.is_file() else None
-    print(f"device={model.device} lm={lm is not None} prior={prior is not None} takes={len(panel)}", flush=True)
+    cache_index = {}
+    if args.use_cache:
+        ci = DATA / "cache" / args.folder.name / "index.json"
+        if ci.is_file():
+            cache_index = {r["file"]: Path(r["npy"]) for r in json.loads(ci.read_text(encoding="utf-8"))}
+    print(f"device={model.device} lm={lm is not None} prior={prior is not None} takes={len(panel)} cache={len(cache_index)}", flush=True)
     clips = []
     for path, text in panel:
-        mouth = preprocess.video_mouth(path, args.gamma)
+        npy = cache_index.get(path.name)
+        mouth = np.load(npy) if npy is not None and npy.is_file() else preprocess.video_mouth(path, args.gamma)
         clips.append((path.name, text, mouth))
     results = {c: [] for c in configs}; refs = [t for _, t, _ in clips]
     for name, text, mouth in clips:

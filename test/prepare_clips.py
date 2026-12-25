@@ -1,4 +1,4 @@
-import argparse, json, re, subprocess
+import argparse, json, re, subprocess, time
 from pathlib import Path
 import engine_path  # noqa
 from engine_path import DATA, HERE, REPO
@@ -16,15 +16,26 @@ def fetch(bvid):
     RAW.mkdir(parents=True, exist_ok=True)
     srt = RAW / f"{bvid}.ai-zh.srt"
     if not srt.is_file():
-        subprocess.run([str(YT), "--cookies", str(COOKIES), f"https://www.bilibili.com/video/{bvid}",
-                        "--write-subs", "--sub-langs", "ai-zh", "--skip-download", "-o", str(RAW / bvid)],
-                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(2):
+            subprocess.run([str(YT), "--cookies", str(COOKIES), f"https://www.bilibili.com/video/{bvid}",
+                            "--write-subs", "--sub-langs", "ai-zh", "--skip-download", "-o", str(RAW / bvid)],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+            if srt.is_file(): break
+            time.sleep(3)
     if not srt.is_file(): return None
     video = RAW / f"{bvid}.mp4"
-    if not video.is_file():
-        subprocess.run([str(YT), "--cookies", str(COOKIES), f"https://www.bilibili.com/video/{bvid}",
-                        "-f", "30064/30032/bestvideo[ext=mp4]", "-o", str(video), "--no-part"],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not video.is_file() or video.stat().st_size < 10000:
+        for attempt in range(3):
+            subprocess.run([str(YT), "--cookies", str(COOKIES), f"https://www.bilibili.com/video/{bvid}",
+                            "-f", "30064/30032/bestvideo[ext=mp4]", "-o", str(video), "--no-part",
+                            "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "30"],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900)
+            if video.is_file() and video.stat().st_size >= 10000:
+                break
+            time.sleep(5 + attempt * 5)
+        else:
+            print(f"  download failed after retries: {bvid}", flush=True)
+            return None
     return video, srt
 
 
@@ -48,7 +59,7 @@ def mouth_motion(a, b):
     return float(d[40:78, 18:78].mean())
 
 
-def scan_video(video, step=3):
+def scan_video(video, step=6):
     tracker = MouthTracker()
     detector = cv2.FaceDetectorYN.create(str(CHECKPOINTS / "yunet.onnx"), "", (320, 320), 0.80, 0.3)
     cap = cv2.VideoCapture(str(video)); fps = cap.get(cv2.CAP_PROP_FPS) or 25
