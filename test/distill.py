@@ -230,6 +230,10 @@ def main():
     cli.add_argument("--blank-weight", type=float, default=1.0)
     cli.add_argument("--ctc-weight", type=float, default=1.0)
     cli.add_argument("--temp", type=float, default=1.0)
+    cli.add_argument("--train-folder-name", default="video_train")
+    cli.add_argument("--eval-folder-name", default="video_eval")
+    cli.add_argument("--viseme-smooth", type=float, default=0.0, help="视位模糊适配：把教师非blank分布在同视位组内平滑的比例 ε")
+    cli.add_argument("--viseme-weight", type=float, default=0.0, help="视位模糊适配：额外视位组级分布 CE 权重（组由声母视位归类）")
     cli.add_argument("--augment", action="store_true")
     cli.add_argument("--seed", type=int, default=0)
     cli.add_argument("--device", default="cuda")
@@ -239,9 +243,31 @@ def main():
     torch.manual_seed(args.seed); np.random.seed(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu")
     tokens = load_tokens(CHECKPOINTS / "char_units.txt")
-    train_rows = load_rows("video_train", tokens)
-    eval_rows = load_rows("video_eval", tokens)
+    train_rows = load_rows(args.train_folder_name, tokens)
+    eval_rows = load_rows(args.eval_folder_name, tokens)
     print(f"train={len(train_rows)} eval={len(eval_rows)} device={device} tokens={len(tokens)}", flush=True)
+    # 视位组映射（声母视位归类：b/p/m、z/c/s/zh/ch/sh/j/q/x 等，见 viseme.COARSE）
+    vis_ids = None
+    vis_size = None
+    if args.viseme_smooth > 0 or args.viseme_weight > 0:
+        from pypinyin import Style, lazy_pinyin
+        import viseme as vs
+        groups = {}
+        ids = torch.full((VOCAB_SIZE,), -1, dtype=torch.long)
+        for i in range(2, len(tokens) - 1):
+            init = lazy_pinyin(tokens[i], style=Style.INITIALS, strict=False)[0]
+            g = vs.COARSE.get(init, "Y")
+            if g not in groups:
+                groups[g] = len(groups)
+            ids[i] = groups[g]
+        extra = len(groups)
+        ids[1] = extra
+        ids[len(tokens) - 1] = extra
+        nb = ids[1:].clone()
+        nb[nb < 0] = extra
+        vis_ids = nb.to(device)
+        vis_size = torch.bincount(vis_ids, minlength=extra + 1).float().to(device)
+        print(f"viseme groups={extra+1} sizes={vis_size.int().tolist()} names={groups}", flush=True)
 
     dilations = tuple(int(x) for x in args.dilations.split(","))
     model = LipStudent(args.width, args.dim, dilations).to(device)
@@ -279,7 +305,7 @@ def main():
         ids_shuffled = order[:]
         batches = [ids_shuffled[s:s + args.batch_size] for s in range(0, len(ids_shuffled), args.batch_size)]
         rng.shuffle(batches)
-        agg = {"loss": 0.0, "ctc": 0.0, "kd": 0.0, "bce": 0.0, "n": 0}
+        agg = {"loss": 0.0, "ctc": 0.0, "kd": 0.0, "bce": 0.0, "vis": 0.0, "n": 0}
         for idxs in batches:
             batch = [train_rows[i] for i in idxs]
             xs, ys, mask, labels = collate(batch, args.augment, rng)
@@ -298,24 +324,42 @@ def main():
             # a full-vocab KL lets the always-dominant blank class collapse the student to all-blank.
             T = args.temp
             tp = F.softmax(ys[..., 1:].float() / T, dim=-1)
+            t_group = None
+            if vis_ids is not None:
+                t_group = torch.zeros(*tp.shape[:-1], int(vis_size.numel()), device=device)
+                t_group.index_add_(-1, vis_ids, tp)
+                if args.viseme_smooth > 0:
+                    spread = t_group.index_select(-1, vis_ids) / vis_size[vis_ids]
+                    tp = (1.0 - args.viseme_smooth) * tp + args.viseme_smooth * spread
+                    tp = tp / tp.sum(-1, keepdim=True).clamp_min(1e-8)
             log_sp = F.log_softmax(logp[..., 1:] / T, dim=-1)
             kd = -(tp * log_sp).sum(-1)
             kd = (kd * mask).sum() / mask.sum()
+            vloss = torch.zeros((), device=device)
+            if vis_ids is not None and args.viseme_weight > 0:
+                q_g = t_group / t_group.sum(-1, keepdim=True).clamp_min(1e-8)
+                p_s = torch.exp(logp[..., 1:].float())
+                s_group = torch.zeros_like(q_g)
+                s_group.index_add_(-1, vis_ids, p_s)
+                s_group = s_group / s_group.sum(-1, keepdim=True).clamp_min(1e-8)
+                vloss = -(q_g * torch.log(s_group.clamp_min(1e-8))).sum(-1)
+                vloss = (vloss * mask).sum() / mask.sum()
             # blank/non-blank timing: BCE between teacher and student non-blank probability per frame
             q_t = torch.exp(torch.logsumexp(ys[..., 1:].float(), dim=-1))            # teacher P(non-blank)
             log_q_s = torch.logsumexp(logp[..., 1:], dim=-1)                        # student log P(non-blank)
             log_1mq_s = logp[..., 0]                                                 # student log P(blank)
             bce = -(q_t * log_q_s + (1 - q_t) * log_1mq_s)
             bce = (bce * mask).sum() / mask.sum()
-            loss = args.ctc_weight * ctc + args.kd_weight * (T * T) * kd + args.blank_weight * bce
+            loss = args.ctc_weight * ctc + args.kd_weight * (T * T) * kd + args.blank_weight * bce + args.viseme_weight * vloss
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             step += 1
-            agg["loss"] += float(loss.detach()); agg["ctc"] += float(ctc.detach()); agg["kd"] += float(kd.detach()); agg["bce"] += float(bce.detach()); agg["n"] += 1
+            agg["loss"] += float(loss.detach()); agg["ctc"] += float(ctc.detach()); agg["kd"] += float(kd.detach()); agg["bce"] += float(bce.detach()); agg["vis"] += float(vloss.detach()); agg["n"] += 1
         msg = {"epoch": epoch, "loss": round(agg["loss"] / agg["n"], 4), "ctc": round(agg["ctc"] / agg["n"], 4),
-               "kd": round(agg["kd"] / agg["n"], 4), "bce": round(agg["bce"] / agg["n"], 4), "lr": round(lr_at(step - 1), 6)}
+               "kd": round(agg["kd"] / agg["n"], 4), "bce": round(agg["bce"] / agg["n"], 4),
+               "vis": round(agg["vis"] / agg["n"], 4), "lr": round(lr_at(step - 1), 6)}
         if epoch % args.eval_every == 0 or epoch == args.epochs:
             # CPU 上评估副本：避免与 GPU 训练显存碎片/峰值冲突（PyTorch 缓存在 8GB 卡上反复 OOM）
             import copy as _copy

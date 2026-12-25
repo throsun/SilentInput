@@ -75,30 +75,36 @@ def scan_video(video, step=6):
             _, faces = detector.detect(small); nfaces = 0 if faces is None else len(faces)
             multi = nfaces > 1
             mouth = tracker.track(frame) if nfaces == 1 else None
+            visible = False
+            if mouth is not None and faces is not None:
+                import mouth_quality
+                mm = mouth_quality.mouth_vis_metrics(frame, (faces[0][4:14] / scale).reshape(5, 2))
+                visible = True if mm is None else mm["visible"]
             hist = cv2.calcHist([frame], [0,1,2], None, [8,8,8], [0,256,0,256,0,256])
             hist = cv2.normalize(hist, hist).flatten()
             if prev_hist is not None and cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA) > 0.5: cuts += 1
             prev_hist = hist
             if mouth is None:
-                curve.append((i/fps, False, 0.0, multi)); prev = None
+                curve.append((i/fps, False, 0.0, multi, False)); prev = None
             else:
                 tracked += 1
                 motion = mouth_motion(prev, mouth) if prev is not None else 0.0
-                curve.append((i/fps, True, motion, multi)); prev = mouth
+                curve.append((i/fps, True, motion, multi, visible)); prev = mouth
         i += 1
     cap.release(); dur = i / fps
     return fps, curve, (tracked/total if total else 0.0), (cuts/(dur/60) if dur > 0 else 0.0), dur
 
 
 def window_stats(curve, start, end):
-    pts = [(ok, mo, mu) for t, ok, mo, mu in curve if start <= t <= end]
-    if not pts: return 0.0, 0.0, 0.0, 0.0
-    track = sum(ok for ok,_,_ in pts) / len(pts)
-    moving = [mo for ok,mo,_ in pts if ok]
+    pts = [(ok, mo, mu, vi) for t, ok, mo, mu, vi in curve if start <= t <= end]
+    if not pts: return 0.0, 0.0, 0.0, 0.0, 0.0
+    track = sum(ok for ok, _, _, _ in pts) / len(pts)
+    moving = [mo for ok, mo, _, _ in pts if ok]
     motion = float(np.mean(moving)) if moving else 0.0
     active = sum(mo >= 3.0 for mo in moving) / len(moving) if moving else 0.0
-    multi = sum(mu for _,_,mu in pts) / len(pts)
-    return track, motion, active, multi
+    multi = sum(mu for _, _, mu, _ in pts) / len(pts)
+    vis = sum(vi for _, _, _, vi in pts) / len(pts)
+    return track, motion, active, multi, vis
 
 
 def choose_clips(lines, curve):
@@ -111,8 +117,8 @@ def choose_clips(lines, curve):
             if e - start > MAX_SECONDS: break
             end = e; text += han
             if end - start >= MIN_SECONDS and len(text) >= 4:
-                track, motion, active, multi = window_stats(curve, start, end)
-                if track >= MIN_TRACK and motion >= MIN_MOTION and active >= 0.5 and multi == 0.0 and len(text) <= 60:
+                track, motion, active, multi, vis = window_stats(curve, start, end)
+                if track >= MIN_TRACK and motion >= MIN_MOTION and active >= 0.5 and multi == 0.0 and vis >= 0.85 and len(text) <= 60:
                     clips.append((start, end, text)); used_until = end; break
     return clips
 
@@ -151,7 +157,7 @@ def main():
         for k, (start, end, text) in enumerate(clips, 1):
             name = f"{bvid}_{k:02d}.mp4"; cut(video, start, end, out / name)
             takes.append({"file": name, "text": text})
-            tr, mo, ac, mu = window_stats(curve, start, end)
+            tr, mo, ac, mu, vi = window_stats(curve, start, end)
             print(f"  {name} [{start:.1f}-{end:.1f}s] track={tr:.0%} motion={mo:.1f} ref={text}", flush=True)
     manifest = out / "score.json"
     existing = json.loads(manifest.read_text(encoding="utf-8"))["takes"] if manifest.is_file() else []

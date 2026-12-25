@@ -2,12 +2,25 @@ import argparse, json, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import numpy as np
+import torch
 import engine_path  # noqa
 from engine_path import DATA, HERE
-import optimize, preprocess, reader
+import distill, optimize, preprocess, reader
+from cnvsr import load_tokens
 from prior import NGramPrior
+from setup_models import CHECKPOINTS
 HTML = HERE / "webui.html"; PRIOR_PATH = DATA / "prior" / "zh.ngram.json.gz"
 LOCK = threading.Lock(); STATE = {}
+
+
+def load_student(ckpt):
+    ck = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+    cfg = ck["config"]
+    dilations = tuple(int(x) for x in str(cfg.get("dilations", "1,2,4,8,16")).split(","))
+    model = distill.LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations)
+    model.load_state_dict(ck["state_dict"]); model.eval()
+    return model, ck.get("epoch")
 
 
 def recognize(data, params):
@@ -17,6 +30,16 @@ def recognize(data, params):
     try:
         tmp.write(data); tmp.close(); start = time.perf_counter()
         mouth = preprocess.video_mouth(Path(tmp.name))
+        if STATE.get("student") is not None:
+            x = torch.from_numpy(np.ascontiguousarray(mouth[:, 4:92, 4:92])).float()
+            x = ((x / 255 - 0.421) / 0.165)[None]
+            with torch.inference_mode():
+                logp = STATE["student"](x)
+            ids = distill.decode_greedy(logp[0].cpu())
+            text = "".join(STATE["tokens"][k] for k in ids)
+            return {"choices": [text] if text else [], "pool": [text] if text else [], "used": True,
+                    "mode": f"student-ep{STATE.get('student_epoch')}", "frames": int(mouth.shape[0]),
+                    "ms": round((time.perf_counter() - start) * 1000)}
         model, lm, prior = STATE["model"], STATE["lm"], STATE["prior"]
         if config == "visual": choices, pool, used = reader.read(model, mouth, None)
         elif config == "qwen3": choices, pool, used = reader.read(model, mouth, lm)
@@ -39,7 +62,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path in ("/", "/index.html"): self._send(200, HTML.read_bytes(), "text/html; charset=utf-8")
-        elif path == "/status": self._send(200, {"device": str(STATE["model"].device), "lm": STATE["lm"] is not None, "prior": STATE["prior"] is not None})
+        elif path == "/status":
+            dev = "cpu" if STATE.get("student") is not None else str(STATE["model"].device)
+            self._send(200, {"device": dev, "lm": STATE["lm"] is not None, "prior": STATE["prior"] is not None,
+                             "student": STATE.get("student") is not None, "epoch": STATE.get("student_epoch")})
         else: self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -60,11 +86,18 @@ class Server(ThreadingHTTPServer):
 
 def main():
     cli = argparse.ArgumentParser(); cli.add_argument("--port", type=int, default=8000); cli.add_argument("--with-qwen", action="store_true")
+    cli.add_argument("--student-ckpt", type=Path, default=None, help="用蒸馏学生检查点做网页推理（替换 284M 教师）")
     args = cli.parse_args()
-    model, lm = reader.load("cpu")
-    if not args.with_qwen: lm = None
-    prior = NGramPrior.load(PRIOR_PATH) if PRIOR_PATH.is_file() else None
-    STATE.update(model=model, lm=lm, prior=prior)
+    if args.student_ckpt:
+        model, epoch = load_student(args.student_ckpt)
+        tokens = load_tokens(CHECKPOINTS / "char_units.txt")
+        STATE.update(model=None, lm=None, prior=None, student=model, student_epoch=epoch, tokens=tokens)
+        print(f"mode=student ckpt={args.student_ckpt} epoch={epoch}", flush=True)
+    else:
+        model, lm = reader.load("cpu")
+        if not args.with_qwen: lm = None
+        prior = NGramPrior.load(PRIOR_PATH) if PRIOR_PATH.is_file() else None
+        STATE.update(model=model, lm=lm, prior=prior, student=None)
     try: server = Server(("127.0.0.1", args.port), Handler)
     except OSError as exc: raise SystemExit(f"端口 {args.port} 不可用（{exc}），换 --port 17890")
     print(f"打开 http://127.0.0.1:{args.port}", flush=True)
