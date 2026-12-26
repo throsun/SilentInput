@@ -60,13 +60,13 @@ def gate_window(curve, ws, we):
     return tr >= 0.95 and mo >= 3.5 and ac >= 0.45 and mu == 0.0 and vi >= 0.85
 
 
-def choose_audio_clips(segs, curve, max_clips=12):
+def choose_audio_clips(segs, curve, max_clips=12, max_sec=14.0):
     clips = []
     i = 0
     while i < len(segs) and len(clips) < max_clips:
         s, e = segs[i]
         j = i + 1
-        while j < len(segs) and segs[j][0] - e <= 0.5 and segs[j][1] - s <= 8.0:
+        while j < len(segs) and segs[j][0] - e <= 0.5 and segs[j][1] - s <= max_sec:
             e = segs[j][1]
             j += 1
         ws = max(0.0, s - 0.10)

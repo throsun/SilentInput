@@ -7,6 +7,7 @@ import torch
 import engine_path  # noqa
 from engine_path import DATA, HERE
 import distill, optimize, preprocess, reader
+import web_pipeline
 from cnvsr import load_tokens
 from prior import NGramPrior
 from setup_models import CHECKPOINTS
@@ -24,38 +25,7 @@ def load_student(ckpt):
 
 
 def recognize(data, params):
-    config = params.get("config", ["prior"])[0]
-    strength = float(params.get("pinyin", ["0.5"])[0]); weight = float(params.get("weight", ["0.5"])[0])
-    tmp = tempfile.NamedTemporaryFile(suffix=".webm", delete=False)
-    try:
-        tmp.write(data); tmp.close(); start = time.perf_counter()
-        mouth = preprocess.video_mouth(Path(tmp.name))
-        models = STATE.get("students") or {}
-        if models:
-            keys = list(models.keys())
-            key = config if config in models else keys[0]
-            model, epoch = models[key]
-            x = torch.from_numpy(np.ascontiguousarray(mouth[:, 4:92, 4:92])).float()
-            x = ((x / 255 - 0.421) / 0.165)[None]
-            with torch.inference_mode():
-                logp = model(x)
-            ids = distill.decode_greedy(logp[0].cpu())
-            text = "".join(STATE["tokens"][k] for k in ids)
-            return {"choices": [text] if text else [], "pool": [text] if text else [], "used": True,
-                    "mode": f"{key}-ep{epoch}", "frames": int(mouth.shape[0]),
-                    "ms": round((time.perf_counter() - start) * 1000)}
-        model, lm, prior = STATE["model"], STATE["lm"], STATE["prior"]
-        if config == "visual": choices, pool, used = reader.read(model, mouth, None)
-        elif config == "qwen3": choices, pool, used = reader.read(model, mouth, lm)
-        elif config == "pinyin": choices, pool, used = optimize.read(model, mouth, None, pinyin_strength=strength)
-        elif config == "prior": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight)
-        elif config == "prior_pinyin": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength)
-        elif config == "prior_homophone": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, homophone=True)
-        elif config == "prior_full": choices, pool, used = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength, homophone=True)
-        else: return {"error": f"unknown config {config}"}
-        return {"choices": choices, "pool": pool, "used": used, "frames": int(mouth.shape[0]), "ms": round((time.perf_counter()-start)*1000)}
-    except Exception as exc: return {"error": str(exc)}
-    finally: Path(tmp.name).unlink(missing_ok=True)
+    return web_pipeline.recognize(STATE, data, params)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -69,16 +39,24 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/status":
             has_st = bool(STATE.get("students"))
             dev = "cpu" if has_st else str(STATE["model"].device)
-            self._send(200, {"device": dev, "lm": STATE["lm"] is not None, "prior": STATE["prior"] is not None,
-                             "student": has_st, "models": list((STATE.get("students") or {}).keys())})
+            cal = STATE.get("calibration") or {}
+            self._send(200, {"device": dev, "lm": STATE["lm"] is not None,
+                             "prior": STATE["prior"] is not None,
+                             "student": has_st, "models": list((STATE.get("students") or {}).keys()),
+                             "calibration": {"gamma": cal.get("gamma"), "config": cal.get("config"), "cer": cal.get("cer")} if cal else None})
         else: self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if urlparse(self.path).path != "/recognize": self._send(404, {"error": "not found"}); return
+        route = urlparse(self.path).path
+        if route not in ("/recognize", "/calibrate"):
+            self._send(404, {"error": "not found"}); return
         length = int(self.headers.get("Content-Length", 0))
-        if not 0 < length <= 60_000_000: self._send(400, {"error": "clip size invalid"}); return
+        if not 0 < length <= 60_000_000:
+            self._send(400, {"error": "clip size invalid"}); return
         data = self.rfile.read(length); params = parse_qs(urlparse(self.path).query)
-        with LOCK: result = recognize(data, params)
+        with LOCK:
+            fn = web_pipeline.calibrate if route == '/calibrate' else web_pipeline.recognize
+            result = fn(STATE, data, params)
         self._send(200, result)
 
     def log_message(self, *a): pass
@@ -94,6 +72,11 @@ def main():
     cli.add_argument("--student-ckpt", type=Path, default=None, help="用蒸馏学生检查点做网页推理（替换 284M 教师）")
     cli.add_argument("--students", nargs="*", default=None, help="多模型选项：key=ckpt 路径，例如 student=... student_viseme=... student_nasal=...")
     args = cli.parse_args()
+    if (DATA / "web_calibration.json").is_file():
+        try:
+            STATE["calibration"] = json.loads((DATA / "web_calibration.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
     if args.students or args.student_ckpt:
         students = {}
         if args.students:

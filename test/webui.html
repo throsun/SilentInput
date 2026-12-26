@@ -50,14 +50,14 @@
 <body>
 <div class="wrap">
   <h1>SilentInput 中文唇语 · 网页测试</h1>
-  <div class="sub">摄像头录制 ≤15 秒无声口型 → 本机识别（无麦克风、无云端）</div>
+  <div class="sub">摄像头录制 ≤14 秒口型 → 本机识别（本地处理，不上传云端）；多句按停顿自动断句</div>
   <div class="grid">
     <div class="card">
       <h2>① 录制口型</h2>
       <video id="preview" autoplay muted playsinline></video>
       <div class="row">
         <button id="startBtn">开启摄像头</button>
-        <button id="recBtn" disabled>开始录制（≤15s）</button>
+        <button id="recBtn" disabled>开始录制（≤14s，可随时点结束）</button>
         <span id="recTimer" class="hint"></span>
       </div>
       <div class="status" id="status"><span class="dot" id="dot"></span><span id="statusText">检查服务状态…</span></div>
@@ -94,7 +94,17 @@
     </div>
   </div>
   <div class="card" style="margin-top:18px">
-    <h2>③ 候选结果 <span class="hint" style="font-weight:400;display:inline">（点击复制 / 点击候选池可复制）</span></h2>
+    <h2>③ 使用前朗读校准（可选，约 30–60 秒，建议先做一次）</h2>
+    <div class="hint">按下面这句话发声朗读一遍（正常语速、正对镜头、嘴不要被挡），读完点结束。系统会自动：① 试 3 档亮度归一化 γ 并选对本机光线最佳的；② 教师模式下比对 4 种解码配置并选校准句字错率最低的；③ 结果保存到 web_calibration.json，之后识别自动沿用。</div>
+    <div style="font-size:17px;font-weight:600;padding:10px 12px;background:#f1f5fb;border-radius:8px;margin:10px 0">八百标兵奔北坡，炮兵并排北边跑。</div>
+    <div class="row">
+      <button id="calBtn" class="ghost" disabled>开始校准录音（照读此句）</button>
+      <span id="calTimer" class="hint"></span>
+    </div>
+    <div class="status" id="calStatus">尚未校准（可选）</div>
+  </div>
+  <div class="card" style="margin-top:18px">
+    <h2>④ 候选结果 <span class="hint" style="font-weight:400;display:inline">（点击复制 / 点击候选池可复制）</span></h2>
     <div class="cands" id="cands"><div class="hint">录制完成后在此显示候选…</div></div>
     <div class="pool" id="pool"></div>
   </div>
@@ -106,6 +116,7 @@ let stream = null, recorder = null, chunks = [], timer = null, recStart = 0;
 async function refreshStatus() {
   try {
     const s = await (await fetch('/status')).json();
+    if (s.calibration) { $('calStatus').textContent = '已保存校准：γ=' + s.calibration.gamma + '，配置=' + s.calibration.config + '，校准字错率 ' + s.calibration.cer + '%'; }
     let t = `服务就绪 · ${s.device} · prior=${s.prior ? '有' : '无'} · lm=${s.lm ? '有' : '无'}`;
     $('statusText').textContent = t;
     $('dot').className = 'dot on';
@@ -123,81 +134,163 @@ async function refreshStatus() {
   }
 }
 
-$('startBtn').onclick = async () => {
+const CALIB_REF = '八百标兵奔北坡炮兵并排北边跑';
+let micAux = false, recMode = null, lastTop = '';
+
+async function openCamera() {
+  const v = { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 }, audio: false });
-    $('preview').srcObject = stream;
-    $('startBtn').disabled = true;
-    $('recBtn').disabled = false;
-    $('statusText').textContent = '摄像头已开启，点击「开始录制」';
-    $('dot').className = 'dot on';
-  } catch (e) {
+    stream = await navigator.mediaDevices.getUserMedia({ video: v, audio: true });
+    micAux = true;
+  } catch (e1) {
+    stream = await navigator.mediaDevices.getUserMedia({ video: v, audio: false });
+    micAux = false;
+  }
+  $('preview').srcObject = stream;
+  $('startBtn').disabled = true;
+  $('recBtn').disabled = false;
+  $('calBtn').disabled = false;
+  $('statusText').textContent = '摄像头已开启' + (micAux ? '（麦克风辅助断句已启用）' : '（无麦克风：将按口型停顿断句）') + '，点「开始录制」或先做校准';
+  $('dot').className = 'dot on';
+}
+
+$('startBtn').onclick = async () => {
+  try { await openCamera(); } catch (e) {
     $('status').className = 'status err';
     $('statusText').textContent = '无法打开摄像头：' + e.message;
   }
 };
 
 function pickMime() {
-  for (const m of ['video/webm;codecs=vp8', 'video/webm', 'video/mp4']) {
+  for (const m of ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm', 'video/mp4']) {
     if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
   }
   return '';
 }
 
-function resetCands(msg) {
-  $('cands').innerHTML = `<div class="hint">${msg || '录制完成后在此显示候选…'}</div>`;
-  $('pool').innerHTML = '';
+function setButtonsIdle() {
+  $('recBtn').disabled = false; $('recBtn').textContent = '开始录制（≤14s，可随时点结束）';
+  $('calBtn').disabled = false; $('calBtn').textContent = '开始校准录音（照读此句）';
+  $('startBtn').disabled = true;
+}
+
+function startRecording(mode) {
+  if (!stream) return;
+  if (recorder && recorder.state === 'recording') return;
+  recMode = mode; chunks = [];
+  const mime = pickMime();
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onstop = handleStop;
+  recorder.start(200);
+  recStart = Date.now();
+  $('recBtn').disabled = (mode !== 'recognize');
+  $('calBtn').disabled = (mode !== 'calibrate');
+  if (mode === 'recognize') $('recBtn').textContent = '正在录制…点击我结束';
+  else $('calBtn').textContent = '正在校准录音…点击我结束';
+  clearInterval(timer);
+  timer = setInterval(() => {
+    const s = (Date.now() - recStart) / 1000;
+    const el = mode === 'recognize' ? $('recTimer') : $('calTimer');
+    el.textContent = s.toFixed(1) + 's / 14s';
+    if (s >= 14.2 && recorder && recorder.state === 'recording') recorder.stop();
+  }, 100);
 }
 
 $('recBtn').onclick = () => {
-  if (!stream) return;
-  chunks = [];
-  recorder = new MediaRecorder(stream, pickMime() ? { mimeType: pickMime() } : undefined);
-  recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-  recorder.onstop = async () => {
-    clearInterval(timer); $('recTimer').textContent = '';
-    $('recBtn').disabled = false; $('recBtn').textContent = '开始录制（≤15s）';
-    const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
-    $('cands').innerHTML = '<div class="hint">识别中…</div>'; $('pool').innerHTML = '';
-    $('statusText').textContent = `上传 ${(blob.size/1024).toFixed(0)} KB · 识别中…`;
-    const cfg = $('config').value;
-    const q = new URLSearchParams({ config: cfg, pinyin: $('pinyin').value, weight: $('weight').value });
-    try {
-      const r = await fetch('/recognize?' + q.toString(), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
-      const j = await r.json();
-      if (j.error) { $('cands').innerHTML = `<div class="hint" style="color:var(--warn)">识别失败：${escapeHtml(j.error)}</div>`; return; }
-      render(j);
-    } catch (e) {
-      $('cands').innerHTML = `<div class="hint" style="color:var(--warn)">请求失败：${escapeHtml(e.message)}</div>`;
-    }
-  };
-  recorder.start();
-  recStart = Date.now();
-  $('recBtn').disabled = true; $('recBtn').textContent = '录制中…点击结束';
-  timer = setInterval(() => {
-    const s = (Date.now() - recStart) / 1000;
-    $('recTimer').textContent = s.toFixed(1) + 's / 15s';
-    if (s >= 15) recorder.stop();
-  }, 100);
+  if (recorder && recorder.state === 'recording' && recMode === 'recognize') { recorder.stop(); return; }
+  startRecording('recognize');
 };
+
+$('calBtn').onclick = () => {
+  if (!stream) return;
+  if (recorder && recorder.state === 'recording' && recMode === 'calibrate') { recorder.stop(); return; }
+  startRecording('calibrate');
+};
+
+function resetCands(msg) {
+  $('cands').innerHTML = `<div class="hint">${msg || '录制完成后在此显示候选…'}</div>`;
+  $('pool').innerHTML = '';
+  lastTop = '';
+}
+
+async function handleStop() {
+  const mode = recMode;
+  clearInterval(timer);
+  $('recTimer').textContent = ''; $('calTimer').textContent = '';
+  setButtonsIdle();
+  const blob = new Blob(chunks, { type: (recorder && recorder.mimeType) || 'video/webm' });
+  const base = new URLSearchParams({ pinyin: $('pinyin').value, weight: $('weight').value, config: $('config').value });
+  if (mode === 'calibrate') {
+    $('calStatus').textContent = '校准中…（比对 γ 与解码配置，约 30–60 秒）';
+    base.set('ref', CALIB_REF);
+    try {
+      const r = await fetch('/calibrate?' + base.toString(), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+      const j = await r.json();
+      if (j.error) { $('calStatus').textContent = '校准失败：' + j.error; return; }
+      let msg = `校准完成：最佳 γ=${j.gamma}，推荐配置=${j.config}，校准句字错率 ${j.cer}%`;
+      if (j.phonetic && Object.keys(j.phonetic).length) msg += `（拼音 ${j.phonetic.pinyin}% / 声母 ${j.phonetic.initial}% / 韵母 ${j.phonetic.final}%）`;
+      msg += ` · ${j.elapsed_ms}ms`;
+      if (j.sweep_config && j.sweep_config.length) msg += '<br>配置对比：' + j.sweep_config.map(x => `${x.config}=${x.cer}%`).join(' · ');
+      if (j.sweep_gamma && j.sweep_gamma.length) msg += '<br>γ 对比：' + j.sweep_gamma.map(x => `γ${x.gamma}=${x.cer}%`).join(' · ');
+      $('calStatus').innerHTML = msg;
+      const sel = $('config');
+      if (j.config && [...sel.options].some(o => o.value === j.config && !o.disabled)) sel.value = j.config;
+      refreshStatus();
+    } catch (e) { $('calStatus').textContent = '校准请求失败：' + e.message; }
+    return;
+  }
+  $('cands').innerHTML = '<div class="hint">识别中…（多句按停顿自动分句）</div>'; $('pool').innerHTML = '';
+  $('statusText').textContent = `上传 ${(blob.size / 1024).toFixed(0)} KB · 识别中…`;
+  try {
+    const r = await fetch('/recognize?' + base.toString(), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+    const j = await r.json();
+    if (j.error) { $('cands').innerHTML = `<div class="hint" style="color:var(--warn)">识别失败：${escapeHtml(j.error)}</div>`; return; }
+    render(j);
+  } catch (e) {
+    $('cands').innerHTML = `<div class="hint" style="color:var(--warn)">请求失败：${escapeHtml(e.message)}</div>`;
+  }
+}
 
 function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 async function copyText(t) { try { await navigator.clipboard.writeText(t); $('statusText').textContent = '已复制：' + t; } catch (e) { $('statusText').textContent = '复制失败：' + e.message; } }
 
 function render(j) {
   const box = $('cands'); box.innerHTML = '';
-  const cs = j.choices || [];
-  if (!cs.length) box.innerHTML = '<div class="hint">没有识别出候选（口型不清或画面无人）。</div>';
-  cs.forEach((t, i) => {
-    const d = document.createElement('div'); d.className = 'cand';
-    d.innerHTML = `<div class="rank">${i + 1}</div><div class="txt">${escapeHtml(t)}</div><div class="copy">点击复制</div>`;
-    d.onclick = () => copyText(t); box.appendChild(d);
+  const pool = $('pool'); pool.innerHTML = '';
+  const segs = (Array.isArray(j.segments) && j.segments.length)
+    ? j.segments
+    : [{ start: 0, end: j.frames ? j.frames / 25 : 0, choices: j.choices || [] }];
+  segs.forEach((seg, idx) => {
+    const wrap = document.createElement('div');
+    wrap.style.width = '100%';
+    const head = document.createElement('div');
+    head.className = 'hint';
+    head.style.margin = '2px 0';
+    head.innerHTML = segs.length > 1
+      ? `<b>第 ${idx + 1} 句</b> · ${Number(seg.start).toFixed(1)}s – ${Number(seg.end).toFixed(1)}s`
+      : `整段 · ${Number(seg.start).toFixed(1)}s – ${Number(seg.end).toFixed(1)}s`;
+    wrap.appendChild(head);
+    const cs = seg.choices || [];
+    if (!cs.length) {
+      const d = document.createElement('div'); d.className = 'hint'; d.textContent = '此句未识别出候选（口型不清/太短/被遮挡）';
+      wrap.appendChild(d);
+    }
+    cs.forEach((t, i) => {
+      const d = document.createElement('div'); d.className = 'cand';
+      d.innerHTML = `<div class="rank">${i + 1}</div><div class="txt">${escapeHtml(t)}</div><div class="copy">点击复制</div>`;
+      d.onclick = () => copyText(t); wrap.appendChild(d);
+    });
+    box.appendChild(wrap);
   });
-  const pool = $('pool');
+  lastTop = segs.length > 1
+    ? segs.map(s => (s.choices || [])[0] || '').join('')
+    : ((segs[0].choices || [])[0] || '');
   (j.pool || []).forEach(t => {
     const c = document.createElement('span'); c.className = 'chip'; c.textContent = t; c.onclick = () => copyText(t); pool.appendChild(c);
   });
-  $('statusText').textContent = `识别完成 · ${j.frames} 帧 · ${j.ms} ms · 候选池 ${j.pool ? j.pool.length : 0} 条`;
+  const g = j.gamma ? ` · γ=${j.gamma}` : '';
+  $('statusText').textContent = `识别完成 · ${j.n_segments || 1} 句 · ${j.frames} 帧 · ${j.ms} ms · ${j.mode || ''}${g}`;
   $('dot').className = 'dot on';
   showMetric();
 }
@@ -211,11 +304,10 @@ function editDistance(a, b) {
 
 function showMetric() {
   const ref = $('ref').value.replace(/[^\u4e00-\u9fff]/g, '');
-  const first = document.querySelector('#cands .cand .txt');
-  if (!ref || !first) { $('metricLine').style.display = 'none'; $('meter').style.width = '0'; return; }
-  const hyp = first.textContent;
+  if (!ref || !lastTop) { $('metricLine').style.display = 'none'; $('meter').style.width = '0'; return; }
+  const hyp = lastTop;
   const err = editDistance(ref, hyp) / ref.length;
-  $('cer').textContent = (err * 100).toFixed(1) + '%（' + editDistance(ref, hyp) + '/' + ref.length + '）';
+  $('cer').textContent = (err * 100).toFixed(1) + '%（' + editDistance(ref, hyp) + ' / ' + ref.length + '）';
   $('metricLine').style.display = 'block';
   $('meter').style.width = Math.max(2, (1 - err) * 100) + '%';
 }
