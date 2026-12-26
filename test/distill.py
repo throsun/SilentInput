@@ -133,19 +133,30 @@ def load_mouth_float(path, augment=False, rng=None):
     return (torch.from_numpy(np.ascontiguousarray(roi)).float() / 255 - 0.421) / 0.165
 
 
-def collate(batch, augment=False, rng=None):
-    tmax = max(len(r["ids"]) and np.load(r["mouth"], mmap_mode="r").shape[0] for r in batch)
-    xs = torch.zeros(len(batch), tmax, 88, 88)
-    ys = torch.zeros(len(batch), tmax, VOCAB_SIZE, dtype=torch.float16)
-    mask = torch.zeros(len(batch), tmax)
-    labels = []
-    for i, r in enumerate(batch):
+def collate(batch, augment=False, rng=None, speed_aug=False):
+    items = []
+    for r in batch:
         m = load_mouth_float(r["mouth"], augment, rng)
+        yl = np.load(r["teacher"]).astype(np.float16)
+        if speed_aug and rng is not None and rng.random() < 0.5:
+            factor = float(rng.uniform(0.85, 1.15))
+            t0 = len(m)
+            tnew = max(8, int(round(t0 / factor)))
+            idx = np.clip(np.round(np.linspace(0, t0 - 1, tnew)), 0, t0 - 1).astype(int)
+            m = m[idx]
+            yl = yl[idx]
+        items.append((m, yl, r["ids"]))
+    tmax = int(math.ceil(max(len(m) for m, _, _ in items) / 32.0) * 32)  # 桶对齐防 CPU allocator 缓存膨胀
+    xs = torch.zeros(len(items), tmax, 88, 88)
+    ys = torch.zeros(len(items), tmax, VOCAB_SIZE, dtype=torch.float16)
+    mask = torch.zeros(len(items), tmax)
+    labels = []
+    for i, (m, yl, ids) in enumerate(items):
         t = len(m)
         xs[i, :t] = m
-        ys[i, :t] = torch.from_numpy(np.load(r["teacher"]).astype(np.float16))
+        ys[i, :t] = torch.from_numpy(yl)
         mask[i, :t] = 1
-        labels.append(torch.tensor(r["ids"], dtype=torch.long))
+        labels.append(torch.tensor(ids, dtype=torch.long))
     return xs, ys, mask, labels
 
 
@@ -234,7 +245,10 @@ def main():
     cli.add_argument("--eval-folder-name", default="video_eval")
     cli.add_argument("--viseme-smooth", type=float, default=0.0, help="视位模糊适配：把教师非blank分布在同视位组内平滑的比例 ε")
     cli.add_argument("--viseme-weight", type=float, default=0.0, help="视位模糊适配：额外视位组级分布 CE 权重（组由声母视位归类）")
+    cli.add_argument("--nasal-smooth", type=float, default=0.0)
+    cli.add_argument("--nasal-weight", type=float, default=0.0)
     cli.add_argument("--augment", action="store_true")
+    cli.add_argument("--speed-aug", action="store_true")
     cli.add_argument("--seed", type=int, default=0)
     cli.add_argument("--device", default="cuda")
     cli.add_argument("--eval-every", type=int, default=5)
@@ -246,9 +260,7 @@ def main():
     train_rows = load_rows(args.train_folder_name, tokens)
     eval_rows = load_rows(args.eval_folder_name, tokens)
     print(f"train={len(train_rows)} eval={len(eval_rows)} device={device} tokens={len(tokens)}", flush=True)
-    # 视位组映射（声母视位归类：b/p/m、z/c/s/zh/ch/sh/j/q/x 等，见 viseme.COARSE）
-    vis_ids = None
-    vis_size = None
+    group_cfg = []
     if args.viseme_smooth > 0 or args.viseme_weight > 0:
         from pypinyin import Style, lazy_pinyin
         import viseme as vs
@@ -265,10 +277,33 @@ def main():
         ids[len(tokens) - 1] = extra
         nb = ids[1:].clone()
         nb[nb < 0] = extra
-        vis_ids = nb.to(device)
-        vis_size = torch.bincount(vis_ids, minlength=extra + 1).float().to(device)
-        print(f"viseme groups={extra+1} sizes={vis_size.int().tolist()} names={groups}", flush=True)
-
+        size = torch.bincount(nb, minlength=extra + 1).float().to(device)
+        group_cfg.append(("viseme", nb.to(device), size, args.viseme_smooth, args.viseme_weight))
+        print(f"viseme groups={extra+1} sizes={size.int().tolist()}", flush=True)
+    if args.nasal_smooth > 0 or args.nasal_weight > 0:
+        from pypinyin import Style, lazy_pinyin
+        pairs = [("an", "ang"), ("en", "eng"), ("in", "ing"), ("ian", "iang"), ("uan", "uang")]
+        fmap = {}
+        for base, ng in pairs:
+            fmap[base] = base
+            fmap[ng] = base
+        groups = {}
+        ids = torch.full((VOCAB_SIZE,), -1, dtype=torch.long)
+        for i in range(2, len(tokens) - 1):
+            fins = lazy_pinyin(tokens[i], style=Style.FINALS, strict=False)
+            fin = fins[0] if fins else ""
+            g = fmap.get(fin, "F:" + fin)
+            if g not in groups:
+                groups[g] = len(groups)
+            ids[i] = groups[g]
+        extra = len(groups)
+        ids[1] = extra
+        ids[len(tokens) - 1] = extra
+        nb = ids[1:].clone()
+        nb[nb < 0] = extra
+        size = torch.bincount(nb, minlength=extra + 1).float().to(device)
+        group_cfg.append(("nasal", nb.to(device), size, args.nasal_smooth, args.nasal_weight))
+        print(f"nasal pairs={pairs} groups={extra+1}", flush=True)
     dilations = tuple(int(x) for x in args.dilations.split(","))
     model = LipStudent(args.width, args.dim, dilations).to(device)
     nparams = sum(p.numel() for p in model.parameters())
@@ -308,55 +343,61 @@ def main():
         agg = {"loss": 0.0, "ctc": 0.0, "kd": 0.0, "bce": 0.0, "vis": 0.0, "n": 0}
         for idxs in batches:
             batch = [train_rows[i] for i in idxs]
-            xs, ys, mask, labels = collate(batch, args.augment, rng)
-            xs, ys, mask = xs.to(device), ys.to(device, non_blocking=True), mask.to(device)
+            xs, ys, mask, labels = collate(batch, args.augment, rng, args.speed_aug)
+            xs, ys, mask = xs.to(device), ys.to(device), mask.to(device)
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             logp = model(xs)  # [B,T,V]
             lengths = mask.sum(1).long().cpu()
-            # hard-label CTC
-            ctc = F.ctc_loss(
-                logp.transpose(0, 1).float(), torch.cat(labels),
-                lengths, torch.tensor([len(l) for l in labels]),
-                blank=0, zero_infinity=True,
-            )
+            # hard-label CTC on SUBTITLE-LABELED samples only (empty targets would push blank collapse)
+            ne = [i for i, l in enumerate(labels) if len(l) > 0]
+            if ne:
+                sub_logp = logp[ne]
+                sub_labels = torch.cat([labels[i] for i in ne])
+                sub_tlens = torch.tensor([len(labels[i]) for i in ne])
+                ctc = F.ctc_loss(
+                    sub_logp.transpose(0, 1).float(), sub_labels,
+                    lengths[ne], sub_tlens, blank=0, zero_infinity=True,
+                )
+            else:
+                ctc = torch.zeros((), device=device)
             # frame-level distillation on the NON-BLANK character distribution:
             # a full-vocab KL lets the always-dominant blank class collapse the student to all-blank.
             T = args.temp
             tp = F.softmax(ys[..., 1:].float() / T, dim=-1)
-            t_group = None
-            if vis_ids is not None:
-                t_group = torch.zeros(*tp.shape[:-1], int(vis_size.numel()), device=device)
-                t_group.index_add_(-1, vis_ids, tp)
-                if args.viseme_smooth > 0:
-                    spread = t_group.index_select(-1, vis_ids) / vis_size[vis_ids]
-                    tp = (1.0 - args.viseme_smooth) * tp + args.viseme_smooth * spread
-                    tp = tp / tp.sum(-1, keepdim=True).clamp_min(1e-8)
             log_sp = F.log_softmax(logp[..., 1:] / T, dim=-1)
+            vloss = torch.zeros((), device=device)
+            for gname, ids_g, size_g, sm, wt in group_cfg:
+                t_g = torch.zeros(*tp.shape[:-1], int(size_g.numel()), device=device)
+                t_g.index_add_(-1, ids_g, tp)
+                if sm > 0:
+                    spread = t_g.index_select(-1, ids_g) / size_g[ids_g]
+                    tp = (1.0 - sm) * tp + sm * spread
+                    tp = tp / tp.sum(-1, keepdim=True).clamp_min(1e-8)
+                if wt > 0:
+                    q_g = t_g / t_g.sum(-1, keepdim=True).clamp_min(1e-8)
+                    p_s = torch.exp(logp[..., 1:].float())
+                    s_g = torch.zeros_like(q_g)
+                    s_g.index_add_(-1, ids_g, p_s)
+                    s_g = s_g / s_g.sum(-1, keepdim=True).clamp_min(1e-8)
+                    vl = -(q_g * torch.log(s_g.clamp_min(1e-8))).sum(-1)
+                    vl = (vl * mask).sum() / mask.sum()
+                    vloss = vloss + wt * vl
             kd = -(tp * log_sp).sum(-1)
             kd = (kd * mask).sum() / mask.sum()
-            vloss = torch.zeros((), device=device)
-            if vis_ids is not None and args.viseme_weight > 0:
-                q_g = t_group / t_group.sum(-1, keepdim=True).clamp_min(1e-8)
-                p_s = torch.exp(logp[..., 1:].float())
-                s_group = torch.zeros_like(q_g)
-                s_group.index_add_(-1, vis_ids, p_s)
-                s_group = s_group / s_group.sum(-1, keepdim=True).clamp_min(1e-8)
-                vloss = -(q_g * torch.log(s_group.clamp_min(1e-8))).sum(-1)
-                vloss = (vloss * mask).sum() / mask.sum()
-            # blank/non-blank timing: BCE between teacher and student non-blank probability per frame
-            q_t = torch.exp(torch.logsumexp(ys[..., 1:].float(), dim=-1))            # teacher P(non-blank)
-            log_q_s = torch.logsumexp(logp[..., 1:], dim=-1)                        # student log P(non-blank)
-            log_1mq_s = logp[..., 0]                                                 # student log P(blank)
+            q_t = torch.exp(torch.logsumexp(ys[..., 1:].float(), dim=-1))
+            log_q_s = torch.logsumexp(logp[..., 1:], dim=-1)
+            log_1mq_s = logp[..., 0]
             bce = -(q_t * log_q_s + (1 - q_t) * log_1mq_s)
             bce = (bce * mask).sum() / mask.sum()
-            loss = args.ctc_weight * ctc + args.kd_weight * (T * T) * kd + args.blank_weight * bce + args.viseme_weight * vloss
+            loss = args.ctc_weight * ctc + args.kd_weight * (T * T) * kd + args.blank_weight * bce + vloss
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             step += 1
             agg["loss"] += float(loss.detach()); agg["ctc"] += float(ctc.detach()); agg["kd"] += float(kd.detach()); agg["bce"] += float(bce.detach()); agg["vis"] += float(vloss.detach()); agg["n"] += 1
+            del logp, xs, ys, mask, tp, log_sp, loss, ctc, kd, bce, vloss
         msg = {"epoch": epoch, "loss": round(agg["loss"] / agg["n"], 4), "ctc": round(agg["ctc"] / agg["n"], 4),
                "kd": round(agg["kd"] / agg["n"], 4), "bce": round(agg["bce"] / agg["n"], 4),
                "vis": round(agg["vis"] / agg["n"], 4), "lr": round(lr_at(step - 1), 6)}

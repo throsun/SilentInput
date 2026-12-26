@@ -36,8 +36,8 @@ def load_pairs(folder, model):
             cache[r["file"]] = _P(r["npy"])
     pairs = []
     for take in spec["takes"]:
-        label = take["text"]
-        if any(c not in lookup for c in label): continue
+        label = take.get("text", "")
+        if not label or any(c not in lookup for c in label): continue
         npy = cache.get(take["file"])
         # 缓存命中时只存路径，训练时按需 np.load（避免 500+ 段口型常驻内存）
         source = npy if npy is not None and npy.is_file() else preprocess.video_mouth(folder / take["file"])

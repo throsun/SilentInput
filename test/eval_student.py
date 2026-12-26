@@ -79,6 +79,10 @@ def main():
     rows = load_index(args.folder)
     if rows is None:
         raise SystemExit(f"run cache_mouths.py for {args.folder} first")
+    mf = DATA / args.folder / "score.json"
+    if mf.is_file():
+        keep = {t["file"] for t in json.loads(mf.read_text(encoding="utf-8"))["takes"]}
+        rows = [r for r in rows if r["file"] in keep]
     if args.limit:
         rows = rows[: args.limit]
     model, ck = build_model(args.ckpt, device)

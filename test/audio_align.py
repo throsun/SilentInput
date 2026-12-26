@@ -92,7 +92,7 @@ def refine_lines(lines, segs):
     return refined
 
 
-def group_clips(refined, max_len=12.5, max_chars=55, max_gap=0.60):
+def group_clips(refined, max_len=8.0, max_chars=32, max_gap=0.60):
     clips = []
     i = 0
     while i < len(refined):

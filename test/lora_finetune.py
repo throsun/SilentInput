@@ -111,6 +111,8 @@ def forward_logp(model, mouth):
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--tag", default="lora-v1")
+    cli.add_argument("--train-folder", default="video_train")
+    cli.add_argument("--eval-folder", default="video_eval")
     cli.add_argument("--rank", type=int, default=8)
     cli.add_argument("--alpha", type=float, default=16.0)
     cli.add_argument("--epochs", type=int, default=3)
@@ -130,11 +132,15 @@ def main():
     model = finetune.load_visual(str(device), str(args.from_adapt) if args.from_adapt else None)
     print(f"device={device} torch threads ok", flush=True)
 
-    train_rows = [r for r in load_index("video_train") if True]
+    train_rows = [r for r in load_index(args.train_folder) if r.get("text")]
     # filter label chars in vocab
     lookup = {c for i, c in enumerate(model.tokens) if 2 <= i < len(model.tokens) - 1}
     train_rows = [r for r in train_rows if all(c in lookup for c in r["text"])]
-    eval_rows = [r for r in load_index("video_eval") if all(c in lookup for c in r["text"])]
+    eval_rows = [r for r in load_index(args.eval_folder) if r.get("text") and all(c in lookup for c in r["text"])]
+    mf = DATA / args.eval_folder / "score.json"
+    if mf.is_file():
+        keep = {t["file"] for t in json.loads(mf.read_text(encoding="utf-8"))["takes"]}
+        eval_rows = [r for r in eval_rows if r["file"] in keep]
     if args.limit:
         train_rows = train_rows[: args.limit]
     print(f"train={len(train_rows)} eval={len(eval_rows)}", flush=True)
@@ -190,7 +196,7 @@ def main():
             row = train_rows[idx]
             mouth = np.load(row["npy"])
             target = torch.tensor([model.tokens.index(c) for c in row["text"]], dtype=torch.long)
-            if len(target) > len(mouth):
+            if len(target) == 0 or len(target) > len(mouth):
                 agg["skip"] += 1
                 continue
             opt.zero_grad(set_to_none=True)

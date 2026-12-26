@@ -30,15 +30,19 @@ def recognize(data, params):
     try:
         tmp.write(data); tmp.close(); start = time.perf_counter()
         mouth = preprocess.video_mouth(Path(tmp.name))
-        if STATE.get("student") is not None:
+        models = STATE.get("students") or {}
+        if models:
+            keys = list(models.keys())
+            key = config if config in models else keys[0]
+            model, epoch = models[key]
             x = torch.from_numpy(np.ascontiguousarray(mouth[:, 4:92, 4:92])).float()
             x = ((x / 255 - 0.421) / 0.165)[None]
             with torch.inference_mode():
-                logp = STATE["student"](x)
+                logp = model(x)
             ids = distill.decode_greedy(logp[0].cpu())
             text = "".join(STATE["tokens"][k] for k in ids)
             return {"choices": [text] if text else [], "pool": [text] if text else [], "used": True,
-                    "mode": f"student-ep{STATE.get('student_epoch')}", "frames": int(mouth.shape[0]),
+                    "mode": f"{key}-ep{epoch}", "frames": int(mouth.shape[0]),
                     "ms": round((time.perf_counter() - start) * 1000)}
         model, lm, prior = STATE["model"], STATE["lm"], STATE["prior"]
         if config == "visual": choices, pool, used = reader.read(model, mouth, None)
@@ -63,9 +67,10 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path in ("/", "/index.html"): self._send(200, HTML.read_bytes(), "text/html; charset=utf-8")
         elif path == "/status":
-            dev = "cpu" if STATE.get("student") is not None else str(STATE["model"].device)
+            has_st = bool(STATE.get("students"))
+            dev = "cpu" if has_st else str(STATE["model"].device)
             self._send(200, {"device": dev, "lm": STATE["lm"] is not None, "prior": STATE["prior"] is not None,
-                             "student": STATE.get("student") is not None, "epoch": STATE.get("student_epoch")})
+                             "student": has_st, "models": list((STATE.get("students") or {}).keys())})
         else: self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -87,17 +92,24 @@ class Server(ThreadingHTTPServer):
 def main():
     cli = argparse.ArgumentParser(); cli.add_argument("--port", type=int, default=8000); cli.add_argument("--with-qwen", action="store_true")
     cli.add_argument("--student-ckpt", type=Path, default=None, help="用蒸馏学生检查点做网页推理（替换 284M 教师）")
+    cli.add_argument("--students", nargs="*", default=None, help="多模型选项：key=ckpt 路径，例如 student=... student_viseme=... student_nasal=...")
     args = cli.parse_args()
-    if args.student_ckpt:
-        model, epoch = load_student(args.student_ckpt)
+    if args.students or args.student_ckpt:
+        students = {}
+        if args.students:
+            for item in args.students:
+                k, v = item.split("=", 1)
+                students[k] = load_student(v)
+        if args.student_ckpt:
+            students.setdefault("student", load_student(args.student_ckpt))
         tokens = load_tokens(CHECKPOINTS / "char_units.txt")
-        STATE.update(model=None, lm=None, prior=None, student=model, student_epoch=epoch, tokens=tokens)
-        print(f"mode=student ckpt={args.student_ckpt} epoch={epoch}", flush=True)
+        STATE.update(model=None, lm=None, prior=None, students=students, tokens=tokens)
+        print(f"mode=student models={list(students.keys())}", flush=True)
     else:
         model, lm = reader.load("cpu")
         if not args.with_qwen: lm = None
         prior = NGramPrior.load(PRIOR_PATH) if PRIOR_PATH.is_file() else None
-        STATE.update(model=model, lm=lm, prior=prior, student=None)
+        STATE.update(model=model, lm=lm, prior=prior, students=None)
     try: server = Server(("127.0.0.1", args.port), Handler)
     except OSError as exc: raise SystemExit(f"端口 {args.port} 不可用（{exc}），换 --port 17890")
     print(f"打开 http://127.0.0.1:{args.port}", flush=True)

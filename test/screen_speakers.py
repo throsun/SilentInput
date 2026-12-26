@@ -24,8 +24,11 @@ STATE_PATH = DISCOVER / "screen_state.json"
 SHEET_DIR = DISCOVER / "sheets"
 
 # 自媒体/拍摄/剪辑/运营类（几乎全是 B-roll + 切镜，实测 0 通过）直接跳过
-META_BAD = re.compile(r"剪辑|拍摄|灯光|场景|布景|设备|麦克风|相机|镜头感|口播质|口播拍摄|口播背景|口播灯|口播场|博主|自媒体|流量|涨粉|起号|变现|运营|脚本|A-roll|上镜|出镜|怎么拍|如何拍|录制|调色|封面|完播|选题|素人|相机|手机拍|支架|美颜")
+META_BAD = re.compile(r"口罩|面罩|蒙面|面具|头套|口部遮挡|剪辑|拍摄|灯光|场景|布景|设备|麦克风|相机|镜头感|口播质|口播拍摄|口播背景|口播灯|口播场|博主|自媒体|流量|涨粉|起号|变现|运营|脚本|A-roll|上镜|出镜|怎么拍|如何拍|录制|调色|封面|完播|选题|素人|相机|手机拍|支架|美颜")
 TOPIC_HI = re.compile(r"面试|教资|教师|考研|考公|公务员|法律|律师|心理|职场|沟通|表达|口才|演讲|科普|医生|健康|历史|读书|财经|商业|教育|学习|成长|管理|销售|汇报|普通话|主持|情绪|认知|能力|思维|方法")
+# 初版只做中文口播：过滤英语教学/外教/中英混杂类内容（口播以英文为主，字幕/口型分布不同）
+EN_BAD = re.compile(r"英语|英文|雅思|托福|口语|外教|留学|双语|English|english|四六级|考研英语|单词|音标|听力|语法|商务英语|日常英语|英语角|美式发音|英式发音|AI 英文|Code|代码|编程|Python|Java|Linux|前端|后端", re.I)
+FOREIGN_BAD = re.compile(r"老外|歪果仁|外国人|美国人|英国人|德国人|法国人|俄罗斯|日本|韩国|印度|翻译|搬运|外网|海外|查理|芒格|虚拟主播|数字人|二次元|虚拟形象|皮套|Vtuber|VTuber|动漫|动画|AI主播|AI 主播|捏脸|3D 人|卡通")
 
 
 def load_state():
@@ -70,58 +73,63 @@ def get_video(bvid):
     return None
 
 
-def probe_video(video, step=10):
-    """2.5Hz 抽样：单人正脸占比、多人帧占比、镜头切换/分钟；保存最大正脸 crop。"""
+def probe_video(video, interval=2.0, max_samples=90):
     det = cv2.FaceDetectorYN.create(str(CHECKPOINTS / "yunet.onnx"), "", (320, 320), 0.80, 0.3)
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    i = n = single = multi = cuts = occluded = 0
+    nfr = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    dur = nfr / fps if fps else 0.0
+    if dur <= 1.0:
+        dur = 1.0
+    times = np.arange(0.4, dur, interval)
+    if len(times) > max_samples:
+        idx = np.linspace(0, len(times) - 1, max_samples).astype(int)
+        times = times[idx]
+    import mouth_quality
+    n = single = multi = cuts = occluded = 0
     hrs = []
     prev_hist = None
     best_face = None
     best_area = 0.0
-    while True:
+    for t in times:
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000.0)
         ok, frame = cap.read()
-        if not ok:
-            break
-        if i % step == 0:
-            n += 1
-            h, w = frame.shape[:2]
-            scale = min(640 / max(h, w), 1.0)
-            small = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
-            det.setInputSize((small.shape[1], small.shape[0]))
-            _, faces = det.detect(small)
-            nf = 0 if faces is None else len(faces)
-            hist = cv2.calcHist([frame], [0, 1, 2], None, [8, 8, 8], [0, 256] * 3)
-            cv2.normalize(hist, hist)
-            if prev_hist is not None and cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA) > 0.42:
-                cuts += 1
-            prev_hist = hist
-            if nf == 1:
-                single += 1
-                import mouth_quality
-                mm = mouth_quality.mouth_vis_metrics(frame, (faces[0][4:14] / scale).reshape(5, 2))
-                if mm is not None and not mm["visible"]:
-                    occluded += 1
-                x, y, bw, bh = [float(v) / scale for v in faces[0][:4]]
-                hrs.append(bh / max(1.0, float(frame.shape[0])))
-                area = bw * bh
-                if area > best_area and bw > 20 and bh > 20:
-                    mx, my = bw * 0.22, bh * 0.22
-                    x0, y0 = max(0, int(x - mx)), max(0, int(y - my))
-                    x1, y1 = min(w, int(x + bw + mx)), min(h, int(y + bh + my))
-                    if x1 - x0 > 24 and y1 - y0 > 24:
-                        crop = frame[y0:y1, x0:x1]
-                        s = 200 / max(crop.shape[:2])
-                        if s > 1:
-                            crop = cv2.resize(crop, (int(crop.shape[1] * s), int(crop.shape[0] * s)), interpolation=cv2.INTER_CUBIC)
-                        best_face = crop
-                        best_area = area
-            elif nf > 1:
-                multi += 1
-        i += 1
+        if not ok or frame is None:
+            continue
+        n += 1
+        h, w = frame.shape[:2]
+        scale = min(480.0 / max(h, w), 1.0)
+        small = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+        det.setInputSize((small.shape[1], small.shape[0]))
+        _, faces = det.detect(small)
+        nf = 0 if faces is None else len(faces)
+        hist = cv2.calcHist([frame], [0, 1, 2], None, [8, 8, 8], [0, 256] * 3)
+        cv2.normalize(hist, hist)
+        if prev_hist is not None and cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA) > 0.5:
+            cuts += 1
+        prev_hist = hist
+        if nf == 1:
+            single += 1
+            mm = mouth_quality.mouth_vis_metrics(frame, (faces[0][4:14] / scale).reshape(5, 2))
+            if mm is not None and not mm["visible"]:
+                occluded += 1
+            x, y, bw, bh = [float(v) / scale for v in faces[0][:4]]
+            hrs.append(bh / max(1.0, float(h)))
+            area = bw * bh
+            if area > best_area and bw > 20 and bh > 20:
+                mx, my = bw * 0.22, bh * 0.22
+                x0, y0 = max(0, int(x - mx)), max(0, int(y - my))
+                x1, y1 = min(w, int(x + bw + mx)), min(h, int(y + bh + my))
+                if x1 - x0 > 24 and y1 - y0 > 24:
+                    crop = frame[y0:y1, x0:x1]
+                    s = 200.0 / max(crop.shape[:2])
+                    if s > 1:
+                        crop = cv2.resize(crop, (int(crop.shape[1] * s), int(crop.shape[0] * s)), interpolation=cv2.INTER_CUBIC)
+                    best_face = crop
+                    best_area = area
+        elif nf > 1:
+            multi += 1
     cap.release()
-    dur = i / fps if fps else 0.0
     face_frac = single / n if n else 0.0
     multi_frac = multi / n if n else 0.0
     cuts_pm = cuts / (dur / 60.0) if dur > 0 else 99.0
@@ -141,13 +149,7 @@ def worker(task):
         bvid = v["bvid"]
         rec = {"mid": mid, "author": author, "bvid": bvid, "title": v.get("title", ""), "duration": v.get("duration", 0)}
         try:
-            # 字幕可选：无字幕的视频同样可用（训练时以教师伪标签/KD 监督），不再因 no_sub 淘汰
-            srt = get_subtitle(bvid)
-            has_sub = False
-            if srt is not None:
-                n_lines = sum(1 for ln in srt.read_text(encoding="utf-8", errors="ignore").splitlines() if any("\u4e00" <= c <= "\u9fff" for c in ln))
-                has_sub = n_lines >= 3
-            rec["has_sub"] = has_sub
+            rec["has_sub"] = bool((RAW / f"{bvid}.ai-zh.srt").is_file())
             video = get_video(bvid)
             if video is None:
                 rec["fail"] = "download"; tries.append(rec.copy()); continue
@@ -225,6 +227,12 @@ def main():
         if cur is not None and not (args.retry_rejected and cur.get("status") == "rejected"):
             continue
         if any(META_BAD.search(v.get("title", "")) for v in sp.get("videos", [])):
+            skipped_meta += 1
+            continue
+        if any(EN_BAD.search(v.get("title", "")) or EN_BAD.search(sp.get("author", "")) for v in sp.get("videos", [])):
+            skipped_meta += 1
+            continue
+        if any(FOREIGN_BAD.search(v.get("title", "")) or FOREIGN_BAD.search(sp.get("author", "")) for v in sp.get("videos", [])):
             skipped_meta += 1
             continue
         tier = 0 if any(TOPIC_HI.search(v.get("title", "")) for v in sp.get("videos", [])) else 1

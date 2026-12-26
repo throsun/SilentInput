@@ -19,9 +19,12 @@ def _work(args):
     out = CACHE / folder.name
     dst = out / f"{stem}.npy"
     if force or not dst.is_file():
-        mouth = preprocess.video_mouth(folder / name, gamma)
-        np.save(dst, mouth)
-        return f"[{i}/{total}] {name} -> {mouth.shape}"
+        try:
+            mouth = preprocess.video_mouth(folder / name, gamma)
+            np.save(dst, mouth)
+            return f"[{i}/{total}] {name} -> {mouth.shape}"
+        except Exception as exc:  # noqa: BLE001
+            return f"[{i}/{total}] SKIP {name} {type(exc).__name__}"
     return f"[{i}/{total}] {name} cached"
 
 
@@ -40,7 +43,11 @@ def cache_folder(folder: Path, gamma=2.0, force=False, jobs=1):
         with mp.Pool(jobs) as pool:
             for msg in pool.imap_unordered(_work, tasks):
                 print(msg, flush=True)
-    index = [{"file": row["file"], "npy": str(out / f"{Path(row['file']).stem}.npy"), "text": row["text"]} for row in takes]
+    index = []
+    for row in takes:
+        npy = out / f"{Path(row['file']).stem}.npy"
+        if npy.is_file():
+            index.append({"file": row["file"], "npy": str(npy), "text": row["text"]})
     index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"index -> {index_path} ({len(index)} takes)", flush=True)
     return index

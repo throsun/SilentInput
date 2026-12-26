@@ -8,9 +8,11 @@ white=0.40) vs clean clips (skin=0.90-0.98, white<=0.006).
 import cv2
 import numpy as np
 
-SKIN_MIN = 0.65
-WHITE_MAX = 0.15
+SKIN_MIN = 0.60
+WHITE_MAX = 0.05
 INNER = (slice(20, 90), slice(15, 81))
+LIP_ROI = (slice(40, 94), slice(14, 82))
+LIP_MIN = 0.04
 
 
 def mouth_vis_metrics(frame_bgr, pts):
@@ -40,10 +42,12 @@ def mouth_vis_metrics(frame_bgr, pts):
     g = crop[..., 1].astype(np.int16)
     r = crop[..., 2].astype(np.int16)
     white = (b > 190) & (g > 190) & (r > 190) & (np.abs(r - b) < 40)
+    lip = (Cr >= 150) & ((Cr.astype(np.int16) - Cb.astype(np.int16)) >= 30) & (Y > 25) & (Y < 210)
     skin_frac = float(skin[INNER].mean())
     white_frac = float(white[INNER].mean())
-    visible = bool(skin_frac >= SKIN_MIN and white_frac <= WHITE_MAX)
-    return {"visible": visible, "skin": round(skin_frac, 3), "white": round(white_frac, 3)}
+    lip_frac = float(lip[LIP_ROI].mean())
+    visible = bool(skin_frac >= SKIN_MIN and white_frac <= WHITE_MAX and lip_frac >= LIP_MIN)
+    return {"visible": visible, "skin": round(skin_frac, 3), "white": round(white_frac, 3), "lip": round(lip_frac, 3)}
 
 
 def clip_occlusion(path, step=4):

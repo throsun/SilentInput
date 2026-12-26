@@ -66,6 +66,9 @@
       <h2>② 识别配置</h2>
       <label>配置</label>
       <select id="config">
+        <option value="student">student · 学生基线（无适配）</option>
+        <option value="student_viseme">student_viseme · 视位适配（b/p/m、齿音）</option>
+        <option value="student_nasal">student_nasal · 前后鼻音适配</option>
         <option value="visual">visual · 纯视觉基线</option>
         <option value="qwen3" data-needs="lm">qwen3 · 整句 Qwen 重排</option>
         <option value="prior" selected>prior · n-gram 先验后验</option>
@@ -107,6 +110,12 @@ async function refreshStatus() {
     $('statusText').textContent = t;
     $('dot').className = 'dot on';
     document.querySelectorAll('#config option[data-needs=lm]').forEach(o => { o.disabled = !s.lm; });
+    if (s.student) {
+      document.querySelectorAll('#config option').forEach(o => { o.disabled = !(s.models || []).includes(o.value); o.style.display = (s.models || []).includes(o.value) ? '' : 'none'; });
+      if (s.models && s.models.length) $('config').value = s.models[0];
+      $('statusText').textContent = '学生模型就绪 · 可选：' + (s.models || []).join(' / ');
+      return;
+    }
     if (!s.prior) document.querySelectorAll('#config option').forEach(o => { if (o.value.includes('prior')) o.disabled = true; });
   } catch (e) {
     $('statusText').textContent = '服务未连接';
