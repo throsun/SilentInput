@@ -62,6 +62,61 @@ def segments(wav, min_speech=0.10, merge_gap=0.16):
     return [(a, b) for a, b in merged if b - a >= min_speech]
 
 
+def rms_at(wav, t, win=0.06):
+    i0 = max(0, int((t - win / 2) * SR)); i1 = min(len(wav), int((t + win / 2) * SR))
+    if i1 <= i0:
+        return 0.0
+    seg = wav[i0:i1]
+    return float(np.sqrt((seg ** 2).mean() + 1e-12))
+
+
+def split_long_segments(wav, segs, max_len=5.0):
+    """Split long speech runs at the lowest-energy (quietest) point, i.e. comma/clause dips."""
+    out = []
+    for a, b in segs:
+        if b - a <= max_len + 0.35:
+            out.append((a, b)); continue
+        cur = a
+        while b - cur > max_len:
+            lo = cur + max(0.9, max_len * 0.45)
+            hi = min(b - 0.45, cur + max_len)
+            if hi <= lo:
+                break
+            ts = np.arange(lo, hi, 0.02)
+            cut = float(ts[int(np.argmin([rms_at(wav, t) for t in ts]))])
+            out.append((cur, cut)); cur = cut
+        out.append((cur, b))
+    return out
+
+
+def clause_segments(wav, min_pause=0.12, long_pause=0.30, min_len=0.8, max_len=5.0, max_segments=16):
+    """Clause-level segmentation: split at comma pauses (>=min_pause) or sentence pauses (>=long_pause)."""
+    runs = segments(wav, min_speech=0.04, merge_gap=0.0)
+    if not runs:
+        return []
+    groups = []
+    cur = list(runs[0])
+    for a, b in runs[1:]:
+        gap = a - cur[1]
+        dur = cur[1] - cur[0]
+        if gap >= long_pause or (gap >= min_pause and dur >= min_len) or (b - cur[0] > max_len and gap >= 0.05):
+            groups.append(tuple(cur)); cur = [a, b]
+        else:
+            cur[1] = b
+    groups.append(tuple(cur))
+    out = split_long_segments(wav, groups, max_len=max_len)
+    # merge leftover micro groups into the following one when gap is short
+    merged = []
+    i = 0
+    while i < len(out):
+        a, b = out[i]
+        if b - a < 0.35 and i + 1 < len(out) and out[i + 1][0] - b <= long_pause:
+            merged.append((a, out[i + 1][1])); i += 2; continue
+        merged.append((a, b)); i += 1
+    merged = [(a, b) for a, b in merged if b - a >= 0.25]
+    return merged[:max_segments]
+
+
 def overlap(a, b, segs):
     s = 0.0
     for x, y in segs:

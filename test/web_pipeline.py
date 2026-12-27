@@ -74,7 +74,11 @@ def decode(state, config, mouth, strength=0.5, weight=0.5):
         with torch.inference_mode():
             logp = model(x)
         ids = distill.decode_greedy(logp[0].cpu())
-        text = "".join(state["tokens"][k] for k in ids)
+        if getattr(model, "arch", "char") == "syllable":
+            table, conv = state.get("syllable_table"), state.get("pinyin_converter")
+            text = conv.decode_ids(ids, table) if (table is not None and conv is not None) else ""
+        else:
+            text = "".join(state["tokens"][k] for k in ids)
         lst = [text] if text else []
         return lst, lst, True, f"{key}-ep{epoch}"
     model, lm, prior = state["model"], state.get("lm"), state.get("prior")
@@ -104,29 +108,24 @@ def choose_segments(path, mouth):
     T = int(len(mouth))
     try:
         wav = audio_align.load_audio(path)
-        aseg = audio_align.segments(wav)
+        # 逗号/短停顿也断句：gap>=0.12s 且当前片段>=0.8s 即切；长停顿>=0.30s 必切；超5s在能量谷切
+        aseg = audio_align.clause_segments(wav, min_pause=0.12, long_pause=0.30, min_len=0.8, max_len=5.0, max_segments=16)
         if aseg:
             segs = []
             for s0, e0 in aseg:
-                a = max(0, int(round((s0 - 0.12) * FPS)))
-                b = min(T, int(round((e0 + 0.20) * FPS)))
-                if b - a >= 8:
+                a = max(0, int(round((s0 - 0.05) * FPS)))
+                b = min(T, int(round((e0 + 0.09) * FPS)))
+                if b - a >= int(round(0.30 * FPS)):
                     segs.append((a, b))
             if segs:
                 m = []
                 for a, b in segs:
-                    if m and a - m[-1][1] < int(round(0.18 * FPS)):
+                    if m and a - m[-1][1] < int(round(0.05 * FPS)):
                         m[-1] = (m[-1][0], max(m[-1][1], b))
                     else:
                         m.append((a, b))
-                mx = int(round(7.5 * FPS)); out = []
-                for a, b in m:
-                    while b - a > mx:
-                        out.append((a, a + mx)); a += mx
-                    if b - a >= 8:
-                        out.append((a, b))
-                if out:
-                    return out[:8]
+                if m:
+                    return m[:16]
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -178,12 +177,32 @@ def recognize(state, data, params):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+CALIB_SENTENCES = [
+    "春天到了，草绿了，风很轻，我和妹妹骑车去公园散步。",
+    "阳光下，小鸟在树上唱歌，花儿开得真好看，鱼儿在水里快乐地游来游去。",
+    "中午很热，妈妈买了苹果、鱼和青菜，还煮了鸡蛋，大家吃得很开心。",
+    "下午六点放学后，老师讲了一个小熊的故事，大家听得很认真，谢谢老师。",
+]
+
+
 def calibrate(state, data, params):
+    """Multi-clip read-aloud calibration (4 easy sentences, all 21 initials + 33 finals + 4 tones).
+
+    Params: ref=<sentence>, idx=<0..total-1>, total=<n>, reset=1 on first sentence.
+    Accumulates per-gamma / per-config error counts across sentences; final call selects
+    global best gamma + decoder config, saves web_calibration.json and returns the record.
+    """
     ref = strip_han(params.get("ref", [""])[0])
     if len(ref) < 3:
         return {"error": "校准需要参考文本 ref（至少 3 个汉字）"}
-    calib = state.get("calibration") or {}
-    config = params.get("config", [None])[0] or calib.get("config") or "prior"
+    total = max(1, int(params.get("total", ["1"])[0] or 1))
+    idx = max(0, int(params.get("idx", ["0"])[0] or 0))
+    reset = (params.get("reset", ["0"])[0] == "1") or idx == 0 or "calib_acc" not in state
+    if reset or state.get("calib_acc", {}).get("total") != total:
+        acc = {"total": total, "refs": [], "gamma": {}, "config": {}, "calls": 0}
+    else:
+        acc = state["calib_acc"]
+    config = params.get("config", [None])[0] or (state.get("calibration") or {}).get("config") or "prior"
     students = state.get("students") or {}
     tmp = tempfile.NamedTemporaryFile(suffix=".webm", delete=False)
     try:
@@ -192,12 +211,14 @@ def calibrate(state, data, params):
         raw = align_mouth.read_video_mouth(Path(tmp.name))
         std2 = preprocess.standardize(preprocess.gamma(raw, 2.0))
         segs = choose_segments(Path(tmp.name), std2)
-        a, b = max(segs, key=lambda ab: ab[1] - ab[0])
-        raw = raw[a:b]
-        seg_note = f"{len(segs)} 段取最长 {a / FPS:.1f}-{b / FPS:.1f}s"
+        if segs:
+            a, b = segs[0][0], segs[-1][1]
+            raw = raw[max(0, a - 2):min(len(raw), b + 2)]
+        seg_note = f"{len(segs)} 段合并 {a / FPS:.1f}-{b / FPS:.1f}s" if segs else "整段"
+        sweep_g, sweep_c = [], []
         if students:
             key = config if config in students else list(students.keys())[0]
-            sweep_g, best = [], (9.0, 2.0)
+            best = (9.0, 2.0)
             for g in GAMMAS:
                 mouth = preprocess.standardize(preprocess.gamma(raw, g))
                 ch, _, _, _ = decode(state, key, mouth)
@@ -206,17 +227,14 @@ def calibrate(state, data, params):
                 sweep_g.append({"gamma": g, "cer": round(cer * 100, 2), "errors": err, "chars": n, "top": top})
                 if cer < best[0] - 1e-9:
                     best = (cer, g)
-            bg = best[1]
-            mouth = preprocess.standardize(preprocess.gamma(raw, bg))
+            mouth = preprocess.standardize(preprocess.gamma(raw, best[1]))
             ch, _, _, md = decode(state, key, mouth)
             top = ch[0] if ch else ""
-            rec = {"gamma": bg, "config": key, "mode": md, "ref": ref, "top": top,
-                   "cer": round(best[0] * 100, 2), "phonetic": phonetic_scores(ref, top),
-                   "sweep_gamma": sweep_g, "sweep_config": [], "segment_note": seg_note,
-                   "elapsed_ms": round((time.perf_counter() - start) * 1000),
-                   "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+            cer_b, err_b, n_b = char_cer(ref, top)
+            sweep_c.append({"config": key, "gamma": best[1], "cer": round(cer_b * 100, 2), "errors": err_b,
+                            "chars": n_b, "top": top, "phonetic": phonetic_scores(ref, top), "mode": md})
         else:
-            sweep_g, best = [], (9.0, 2.0)
+            best = (9.0, 2.0)
             vis_by_g = {}
             for g in GAMMAS:
                 mouth = preprocess.standardize(preprocess.gamma(raw, g))
@@ -224,10 +242,8 @@ def calibrate(state, data, params):
                 top = ch[0] if ch else ""
                 cer, err, n = char_cer(ref, top)
                 vis_by_g[g] = {"config": "visual", "gamma": g, "cer": round(cer * 100, 2),
-                               "errors": err, "chars": n, "top": top,
-                               "phonetic": phonetic_scores(ref, top)}
-                sweep_g.append({"gamma": g, "cer": round(cer * 100, 2), "errors": err, "chars": n,
-                                "top": top, "phonetic": vis_by_g[g]["phonetic"]})
+                               "errors": err, "chars": n, "top": top, "phonetic": phonetic_scores(ref, top)}
+                sweep_g.append({"gamma": g, "cer": round(cer * 100, 2), "errors": err, "chars": n, "top": top})
                 if cer < best[0] - 1e-9:
                     best = (cer, g)
             bg = best[1]
@@ -240,16 +256,37 @@ def calibrate(state, data, params):
                 top = ch[0] if ch else ""
                 cer, err, n = char_cer(ref, top)
                 sweep_c.append({"config": cfg, "gamma": bg, "cer": round(cer * 100, 2),
-                                "errors": err, "chars": n, "top": top,
-                                "phonetic": phonetic_scores(ref, top)})
-            best_c = min(sweep_c, key=lambda r: (r["cer"], TIE_PREF.index(r["config"])))
-            rec = {"gamma": bg, "config": best_c["config"], "ref": ref, "top": best_c["top"],
-                   "cer": round(best_c["cer"], 2), "errors": best_c["errors"], "chars": best_c["chars"],
-                   "phonetic": best_c["phonetic"], "sweep_gamma": sweep_g, "sweep_config": sweep_c,
-                   "segment_note": seg_note,
-                   "elapsed_ms": round((time.perf_counter() - start) * 1000),
-                   "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+                                "errors": err, "chars": n, "top": top, "phonetic": phonetic_scores(ref, top)})
+        for r in sweep_g:
+            slot = acc["gamma"].setdefault(str(r["gamma"]), {"err": 0, "chars": 0, "sent": 0})
+            slot["err"] += r["errors"]; slot["chars"] += r["chars"]; slot["sent"] += 1
+        for r in sweep_c:
+            slot = acc["config"].setdefault(r["config"], {"err": 0, "chars": 0, "sent": 0})
+            slot["err"] += r["errors"]; slot["chars"] += r["chars"]; slot["sent"] += 1
+        acc["refs"].append(ref)
+        acc["calls"] += 1
+        elapsed = round((time.perf_counter() - start) * 1000)
+        if acc["calls"] < total and idx < total - 1:
+            state["calib_acc"] = acc
+            return {"partial": True, "done": acc["calls"], "next_idx": idx + 1, "total": total,
+                    "idx": idx, "cer": round(best[0] * 100, 2), "sweep_gamma": sweep_g,
+                    "sweep_config": sweep_c, "segment_note": seg_note, "elapsed_ms": elapsed}
+        # final: aggregate across all sentences
+        agg_g = {g: {"gamma": float(g), "cer": round(v["err"] * 100 / max(v["chars"], 1), 2),
+                     "errors": v["err"], "chars": v["chars"]} for g, v in acc["gamma"].items()}
+        agg_c = {c: {"config": c, "cer": round(v["err"] * 100 / max(v["chars"], 1), 2),
+                     "errors": v["err"], "chars": v["chars"]} for c, v in acc["config"].items()}
+        g_list = [agg_g[k] for k in sorted(agg_g, key=lambda x: float(x))]
+        bg_final = min(g_list, key=lambda r: r["cer"])["gamma"] if g_list else 2.0
+        c_list = sorted(agg_c.values(), key=lambda r: (r["cer"], TIE_PREF.index(r["config"]) if r["config"] in TIE_PREF else 99))
+        best_c = c_list[0] if c_list else {"config": config, "cer": 0.0, "errors": 0, "chars": 0}
+        rec = {"gamma": bg_final, "config": best_c["config"], "ref": "；".join(acc["refs"]),
+               "top": "", "cer": best_c["cer"], "errors": best_c["errors"], "chars": best_c["chars"],
+               "phonetic": {}, "sweep_gamma": g_list, "sweep_config": c_list,
+               "sentences": acc["refs"], "sentence_count": acc["calls"], "segment_note": seg_note,
+               "elapsed_ms": elapsed, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         state["calibration"] = rec
+        state.pop("calib_acc", None)
         CALIB_PATH.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
         return rec
     except Exception as exc:  # noqa: BLE001

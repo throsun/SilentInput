@@ -19,8 +19,10 @@ def load_student(ckpt):
     ck = torch.load(str(ckpt), map_location="cpu", weights_only=False)
     cfg = ck["config"]
     dilations = tuple(int(x) for x in str(cfg.get("dilations", "1,2,4,8,16")).split(","))
-    model = distill.LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations)
+    model = distill.LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations,
+                               vocab=cfg.get("vocab_size", 4470))
     model.load_state_dict(ck["state_dict"]); model.eval()
+    model.arch = cfg.get("arch", "char")
     return model, ck.get("epoch")
 
 
@@ -43,7 +45,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"device": dev, "lm": STATE["lm"] is not None,
                              "prior": STATE["prior"] is not None,
                              "student": has_st, "models": list((STATE.get("students") or {}).keys()),
-                             "calibration": {"gamma": cal.get("gamma"), "config": cal.get("config"), "cer": cal.get("cer")} if cal else None})
+                             "calib_sentences": web_pipeline.CALIB_SENTENCES,
+                             "calibration": {"gamma": cal.get("gamma"), "config": cal.get("config"), "cer": cal.get("cer"),
+                                             "sentence_count": cal.get("sentence_count")} if cal else None})
         else: self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -87,6 +91,13 @@ def main():
             students.setdefault("student", load_student(args.student_ckpt))
         tokens = load_tokens(CHECKPOINTS / "char_units.txt")
         STATE.update(model=None, lm=None, prior=None, students=students, tokens=tokens)
+        if any(getattr(m, "arch", "char") == "syllable" for m, _ in students.values()):
+            import syllable_lm as slm
+            table = slm.build_table(tokens, DATA / "student" / "syllable_table.json")
+            prior = NGramPrior.load(PRIOR_PATH) if PRIOR_PATH.is_file() else None
+            STATE["syllable_table"] = table
+            STATE["pinyin_converter"] = slm.PinyinConverter(prior, tokens, cache_path=DATA / "prior" / "pinyin_candidates.json") if prior else None
+            STATE["prior"] = prior
         print(f"mode=student models={list(students.keys())}", flush=True)
     else:
         model, lm = reader.load("cpu")

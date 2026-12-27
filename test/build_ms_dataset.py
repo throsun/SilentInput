@@ -29,7 +29,7 @@ from cache_mouths import CACHE
 NUM_RE = re.compile(r"_(\d+)\.mp4$")
 
 
-def build_one(src, dst, max_frames=360, max_chars=72, require_label=True, min_clips=1):
+def build_one(src, dst, max_frames=360, max_chars=72, require_label=True, min_clips=1, only_bvids=None):
     src_cache = CACHE / src
     idx_path = src_cache / "index.json"
     if not idx_path.is_file():
@@ -52,6 +52,8 @@ def build_one(src, dst, max_frames=360, max_chars=72, require_label=True, min_cl
         tp = r.get("teacher") or str(src_cache / "teacher" / f"{stem}.npy")
         if not Path(npy).is_file() or not Path(tp).is_file():
             dropped_missing.append(r["file"])
+            continue
+        if only_bvids is not None and stem.rsplit("_", 1)[0] not in only_bvids:
             continue
         kept.append({"file": r["file"], "stem": stem, "npy": npy, "teacher": tp, "text": text})
 
@@ -134,6 +136,7 @@ def main():
     cli.add_argument("--max-chars", type=int, default=72)
     cli.add_argument("--min-clips", type=int, default=1)
     cli.add_argument("--allow-unlabeled", action="store_true")
+    cli.add_argument("--only-bvids", nargs="*", default=None)
     args = cli.parse_args()
     pairs = [tuple(p.split(":", 1)) for p in args.pairs]
     if args.src:
@@ -141,7 +144,8 @@ def main():
     if not pairs:
         raise SystemExit("nothing to do; pass --pairs or --src/--dst")
     for src, dst in pairs:
-        build_one(src, dst, args.max_frames, args.max_chars, not args.allow_unlabeled, args.min_clips)
+        build_one(src, dst, args.max_frames, args.max_chars, not args.allow_unlabeled, args.min_clips,
+                  set(args.only_bvids) if args.only_bvids else None)
 
 
 if __name__ == "__main__":

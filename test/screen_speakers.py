@@ -25,7 +25,7 @@ SHEET_DIR = DISCOVER / "sheets"
 
 # 自媒体/拍摄/剪辑/运营类（几乎全是 B-roll + 切镜，实测 0 通过）直接跳过
 META_BAD = re.compile(r"口罩|面罩|蒙面|面具|头套|口部遮挡|剪辑|拍摄|灯光|场景|布景|设备|麦克风|相机|镜头感|口播质|口播拍摄|口播背景|口播灯|口播场|博主|自媒体|流量|涨粉|起号|变现|运营|脚本|A-roll|上镜|出镜|怎么拍|如何拍|录制|调色|封面|完播|选题|素人|相机|手机拍|支架|美颜")
-TOPIC_HI = re.compile(r"面试|教资|教师|考研|考公|公务员|法律|律师|心理|职场|沟通|表达|口才|演讲|科普|医生|健康|历史|读书|财经|商业|教育|学习|成长|管理|销售|汇报|普通话|主持|情绪|认知|能力|思维|方法")
+TOPIC_HI = re.compile(r"面试|教资|教师|考研|考公|公务员|法律|律师|心理|职场|沟通|表达|口才|演讲|科普|医生|健康|历史|读书|财经|商业|教育|学习|成长|管理|销售|汇报|普通话|主持|情绪|认知|能力|思维|方法|新闻|主播|播报|评论|时评|访谈|对话|记者|联播|观察|观点|解读")
 # 初版只做中文口播：过滤英语教学/外教/中英混杂类内容（口播以英文为主，字幕/口型分布不同）
 EN_BAD = re.compile(r"英语|英文|雅思|托福|口语|外教|留学|双语|English|english|四六级|考研英语|单词|音标|听力|语法|商务英语|日常英语|英语角|美式发音|英式发音|AI 英文|Code|代码|编程|Python|Java|Linux|前端|后端", re.I)
 FOREIGN_BAD = re.compile(r"老外|歪果仁|外国人|美国人|英国人|德国人|法国人|俄罗斯|日本|韩国|印度|翻译|搬运|外网|海外|查理|芒格|虚拟主播|数字人|二次元|虚拟形象|皮套|Vtuber|VTuber|动漫|动画|AI主播|AI 主播|捏脸|3D 人|卡通")
@@ -149,7 +149,11 @@ def worker(task):
         bvid = v["bvid"]
         rec = {"mid": mid, "author": author, "bvid": bvid, "title": v.get("title", ""), "duration": v.get("duration", 0)}
         try:
-            rec["has_sub"] = bool((RAW / f"{bvid}.ai-zh.srt").is_file())
+            # 硬性要求：必须有字幕；无可用字幕的视频直接过滤（不再下载视频）
+            sub = get_subtitle(bvid)
+            rec["has_sub"] = bool(sub)
+            if sub is None:
+                rec["fail"] = "no_sub"; tries.append(rec.copy()); continue
             video = get_video(bvid)
             if video is None:
                 rec["fail"] = "download"; tries.append(rec.copy()); continue

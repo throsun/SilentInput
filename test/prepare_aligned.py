@@ -79,7 +79,8 @@ def choose_audio_clips(segs, curve, max_clips=12, max_sec=14.0):
     return clips
 
 
-def choose_labeled_clips(refined_lines, curve, max_clips=12):
+def choose_labeled_clips(refined_lines, curve, max_clips=12, max_sec=14.0, max_chars=64):
+    """Group consecutive subtitle lines into multi-sentence clips (<= max_sec, <= max_chars)."""
     clips = []
     i = 0
     while i < len(refined_lines) and len(clips) < max_clips:
@@ -87,14 +88,14 @@ def choose_labeled_clips(refined_lines, curve, max_clips=12):
         j = i + 1
         while j < len(refined_lines):
             s2, e2, h2 = refined_lines[j]
-            if s2 - e > 0.60 or e2 - s > 8.0 or len(han) + len(h2) > 32:
+            if s2 - e > 0.60 or e2 - s > max_sec or len(han) + len(h2) > max_chars:
                 break
             e = e2
             han = han + h2
             j += 1
         ws = max(0.0, s - 0.10)
         we = e + 0.12
-        if 2.4 <= we - ws <= 9.0 and gate_window(curve, ws, we):
+        if 2.4 <= we - ws <= min(15.0, max_sec + 0.5) and gate_window(curve, ws, we):
             clips.append((ws, we, han))
             i = j
         else:
@@ -181,7 +182,7 @@ def worker(task):
     if not labeled and labeled_only:
         return bvid, {"rejected": True, "profile": profile, "reason": "no_labeled_clips"}, "REJECT-NOLABEL", round(time.time() - t0, 1)
     if not labeled:
-        clips = choose_audio_clips(segs, curve, max_clips)
+        clips = choose_audio_clips(segs, curve, max_clips, max_sec=14.0)
     takes = []
     for k, (ws, we, text) in enumerate(clips, 1):
         name = f"{bvid}_{k:02d}.mp4"
@@ -200,15 +201,16 @@ def main():
     cli.add_argument("--jobs", type=int, default=4)
     cli.add_argument("--max-clips", type=int, default=12)
     cli.add_argument("--no-filter-bvids", nargs="*", default=[])
-    cli.add_argument("--labeled-only", action="store_true")
+    cli.add_argument("--allow-unlabeled", action="store_true", help="默认必须有字幕：没有可用字幕的视频直接过滤")
     args = cli.parse_args()
+    labeled_only = not args.allow_unlabeled
     args.out.mkdir(parents=True, exist_ok=True)
     PARTS.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     for bvid in args.bvids:
         media = ensure_media(bvid)
         print(f"[download] {bvid} {'ok' if media else 'FAILED'} ({time.time()-t0:.0f}s)", flush=True)
-    tasks = [(b, str(args.out), args.max_clips, b in set(args.no_filter_bvids), args.labeled_only) for b in args.bvids]
+    tasks = [(b, str(args.out), args.max_clips, b in set(args.no_filter_bvids), labeled_only) for b in args.bvids]
     results = []
     with mp.Pool(args.jobs) as pool:
         for res in pool.imap_unordered(worker, tasks):

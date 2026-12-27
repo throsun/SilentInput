@@ -50,7 +50,7 @@
 <body>
 <div class="wrap">
   <h1>SilentInput 中文唇语 · 网页测试</h1>
-  <div class="sub">摄像头录制 ≤14 秒口型 → 本机识别（本地处理，不上传云端）；多句按停顿自动断句</div>
+  <div class="sub">摄像头录制 ≤14 秒口型 → 本机识别（本地处理，不上传云端）；按逗号短停顿 / 句号长停顿自动断句（每段 ≤5 秒）</div>
   <div class="grid">
     <div class="card">
       <h2>① 录制口型</h2>
@@ -95,10 +95,10 @@
   </div>
   <div class="card" style="margin-top:18px">
     <h2>③ 使用前朗读校准（可选，约 30–60 秒，建议先做一次）</h2>
-    <div class="hint">按下面这句话发声朗读一遍（正常语速、正对镜头、嘴不要被挡），读完点结束。系统会自动：① 试 3 档亮度归一化 γ 并选对本机光线最佳的；② 教师模式下比对 4 种解码配置并选校准句字错率最低的；③ 结果保存到 web_calibration.json，之后识别自动沿用。</div>
-    <div style="font-size:17px;font-weight:600;padding:10px 12px;background:#f1f5fb;border-radius:8px;margin:10px 0">八百标兵奔北坡，炮兵并排北边跑。</div>
+    <div class="hint">依次朗读下面 4 句简单的话（每句 20–30 字、约 5–7 秒；读完点结束再读下一句）。全部读完后系统汇总：① 比较 3 档亮度归一化 γ 选对光线最佳的；② 教师模式下比较 4 种解码配置选整体字错率最低的；③ 结果保存到 web_calibration.json，之后识别自动沿用。4 句合起来覆盖全部 21 个声母、33 个韵母和四声，且都是日常口语，没有绕口令。</div>
+    <ol id="calibRefs" style="font-size:16px;font-weight:600;padding:8px 8px 8px 28px;background:#f1f5fb;border-radius:8px;margin:10px 0;line-height:1.8"></ol>
     <div class="row">
-      <button id="calBtn" class="ghost" disabled>开始校准录音（照读此句）</button>
+      <button id="calBtn" class="ghost" disabled>开始校准录音（第 1/4 句）</button>
       <span id="calTimer" class="hint"></span>
     </div>
     <div class="status" id="calStatus">尚未校准（可选）</div>
@@ -134,8 +134,25 @@ async function refreshStatus() {
   }
 }
 
-const CALIB_REF = '八百标兵奔北坡炮兵并排北边跑';
-let micAux = false, recMode = null, lastTop = '';
+let CALIB_REFS = [
+  '春天到了，草绿了，风很轻，我和妹妹骑车去公园散步。',
+  '阳光下，小鸟在树上唱歌，花儿开得真好看，鱼儿在水里快乐地游来游去。',
+  '中午很热，妈妈买了苹果、鱼和青菜，还煮了鸡蛋，大家吃得很开心。',
+  '下午六点放学后，老师讲了一个小熊的故事，大家听得很认真，谢谢老师。',
+];
+let calibIdx = 0, micAux = false, recMode = null, lastTop = '';
+
+function calibBtnText() {
+  if (calibIdx >= CALIB_REFS.length) return '重新校准（第 1/' + CALIB_REFS.length + ' 句）';
+  return '开始校准录音（第 ' + (calibIdx + 1) + '/' + CALIB_REFS.length + ' 句）';
+}
+function renderCalibRefs() {
+  const el = $('calibRefs');
+  if (!el) return;
+  el.innerHTML = CALIB_REFS.map((t, i) => `<li style="${i === calibIdx ? 'color:#2563eb' : ''}">${escapeHtml(t)}${i === calibIdx ? ' ← 当前' : ''}</li>`).join('');
+  if ($('calBtn') && !(recorder && recorder.state === 'recording')) $('calBtn').textContent = calibBtnText();
+}
+renderCalibRefs();
 
 async function openCamera() {
   const v = { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } };
@@ -170,7 +187,7 @@ function pickMime() {
 
 function setButtonsIdle() {
   $('recBtn').disabled = false; $('recBtn').textContent = '开始录制（≤14s，可随时点结束）';
-  $('calBtn').disabled = false; $('calBtn').textContent = '开始校准录音（照读此句）';
+  $('calBtn').disabled = false; $('calBtn').textContent = calibBtnText();
   $('startBtn').disabled = true;
 }
 
@@ -221,25 +238,38 @@ async function handleStop() {
   setButtonsIdle();
   const blob = new Blob(chunks, { type: (recorder && recorder.mimeType) || 'video/webm' });
   const base = new URLSearchParams({ pinyin: $('pinyin').value, weight: $('weight').value, config: $('config').value });
-  if (mode === 'calibrate') {
-    $('calStatus').textContent = '校准中…（比对 γ 与解码配置，约 30–60 秒）';
-    base.set('ref', CALIB_REF);
-    try {
-      const r = await fetch('/calibrate?' + base.toString(), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
-      const j = await r.json();
-      if (j.error) { $('calStatus').textContent = '校准失败：' + j.error; return; }
-      let msg = `校准完成：最佳 γ=${j.gamma}，推荐配置=${j.config}，校准句字错率 ${j.cer}%`;
-      if (j.phonetic && Object.keys(j.phonetic).length) msg += `（拼音 ${j.phonetic.pinyin}% / 声母 ${j.phonetic.initial}% / 韵母 ${j.phonetic.final}%）`;
-      msg += ` · ${j.elapsed_ms}ms`;
-      if (j.sweep_config && j.sweep_config.length) msg += '<br>配置对比：' + j.sweep_config.map(x => `${x.config}=${x.cer}%`).join(' · ');
-      if (j.sweep_gamma && j.sweep_gamma.length) msg += '<br>γ 对比：' + j.sweep_gamma.map(x => `γ${x.gamma}=${x.cer}%`).join(' · ');
-      $('calStatus').innerHTML = msg;
-      const sel = $('config');
-      if (j.config && [...sel.options].some(o => o.value === j.config && !o.disabled)) sel.value = j.config;
-      refreshStatus();
-    } catch (e) { $('calStatus').textContent = '校准请求失败：' + e.message; }
-    return;
-  }
+    if (mode === 'calibrate') {
+      if (calibIdx >= CALIB_REFS.length) calibIdx = 0;
+      $('calStatus').textContent = `校准中（第 ${calibIdx + 1}/${CALIB_REFS.length} 句）…比对 γ 与解码配置`;
+      base.set('ref', CALIB_REFS[calibIdx]);
+      base.set('idx', calibIdx);
+      base.set('total', CALIB_REFS.length);
+      base.set('reset', calibIdx === 0 ? '1' : '0');
+      try {
+        const r = await fetch('/calibrate?' + base.toString(), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob });
+        const j = await r.json();
+        if (j.error) { $('calStatus').textContent = '校准失败：' + j.error; return; }
+        if (j.partial) {
+          calibIdx = j.next_idx;
+          renderCalibRefs();
+          $('calStatus').innerHTML = `第 ${j.done}/${j.total} 句完成（本句字错率 ${j.cer}%）` +
+            (calibIdx < CALIB_REFS.length ? `，请点「${calibBtnText()}」读下一句：<b>${escapeHtml(CALIB_REFS[calibIdx])}</b>` : '');
+          return;
+        }
+        let msg = `校准完成（${j.sentence_count || 1} 句）：最佳 γ=${j.gamma}，推荐配置=${j.config}，总字错率 ${j.cer}%`;
+        if (j.phonetic && Object.keys(j.phonetic).length) msg += `（拼音 ${j.phonetic.pinyin}% / 声母 ${j.phonetic.initial}% / 韵母 ${j.phonetic.final}%）`;
+        msg += ` · ${j.elapsed_ms}ms`;
+        if (j.sweep_config && j.sweep_config.length) msg += '<br>配置对比：' + j.sweep_config.map(x => `${x.config}=${x.cer}%`).join(' · ');
+        if (j.sweep_gamma && j.sweep_gamma.length) msg += '<br>γ 对比：' + j.sweep_gamma.map(x => `γ${x.gamma}=${x.cer}%`).join(' · ');
+        $('calStatus').innerHTML = msg;
+        calibIdx = 0;
+        renderCalibRefs();
+        const sel = $('config');
+        if (j.config && [...sel.options].some(o => o.value === j.config && !o.disabled)) sel.value = j.config;
+        refreshStatus();
+      } catch (e) { $('calStatus').textContent = '校准请求失败：' + e.message; }
+      return;
+    }
   $('cands').innerHTML = '<div class="hint">识别中…（多句按停顿自动分句）</div>'; $('pool').innerHTML = '';
   $('statusText').textContent = `上传 ${(blob.size / 1024).toFixed(0)} KB · 识别中…`;
   try {

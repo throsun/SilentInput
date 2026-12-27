@@ -15,7 +15,7 @@ def build(ckpt_path, device="cpu"):
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
     dilations = tuple(int(x) for x in str(cfg.get("dilations", "1,2,4,8,16")).split(","))
-    model = LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations)
+    model = LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations, vocab=cfg.get("vocab_size", 4470))
     model.load_state_dict(ck["state_dict"])
     model.to(device).eval()
     return model, cfg

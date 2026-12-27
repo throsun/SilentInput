@@ -24,7 +24,7 @@ def motion_curve(mouth):
     if len(g) < 2:
         return np.zeros(0, dtype=np.float32)
     d = np.abs(np.diff(g, axis=0)).mean(axis=(1, 2))
-    return _smooth(d)
+    return _smooth(d, 3)
 
 
 def _runs(mask):
@@ -41,7 +41,7 @@ def _runs(mask):
     return out
 
 
-def segment_mouth(mouth, fps=FPS, min_pause=0.32, min_burst=0.18, min_len=0.9, max_len=7.5, max_segments=8):
+def segment_mouth(mouth, fps=FPS, min_pause=0.14, min_burst=0.12, min_len=0.5, max_len=5.0, max_segments=16):
     """Return list of (start_frame, end_frame) for speech sentences (visual pauses split)."""
     T = int(len(mouth))
     if T < 8:
@@ -55,7 +55,7 @@ def segment_mouth(mouth, fps=FPS, min_pause=0.32, min_burst=0.18, min_len=0.9, m
         return [(0, T)]
     # quiet frame = motion well below the speech-level median (real videos have
     # compression noise ~1-2, hence the absolute floor 0.55)
-    thr = max(0.55, min(0.30 * med, 0.45 * p75))
+    thr = max(0.50, min(0.44 * med, 0.56 * p75))
     act = sm > thr
     raw = [(a, b + 1) for a, b in _runs(act)]
     gap = int(round(min_pause * fps))
@@ -111,7 +111,7 @@ def segment_mouth(mouth, fps=FPS, min_pause=0.32, min_burst=0.18, min_len=0.9, m
     return res
 
 
-def segments_from_curve(sm, T, fps=FPS, min_pause=0.24, min_burst=0.16, min_len=0.8, max_len=7.5, max_segments=8):
+def segments_from_curve(sm, T, fps=FPS, min_pause=0.14, min_burst=0.12, min_len=0.5, max_len=5.0, max_segments=16):
     """Same splitting logic but from a precomputed motion curve (len ~T-1)."""
     sm = np.asarray(sm, dtype=np.float32)
     if T < 8 or len(sm) < 4:
@@ -119,7 +119,7 @@ def segments_from_curve(sm, T, fps=FPS, min_pause=0.24, min_burst=0.16, min_len=
     med = float(np.median(sm)); p75 = float(np.percentile(sm, 75))
     if med < 0.5:
         return [(0, T)]
-    thr = max(0.55, min(0.30 * med, 0.45 * p75))
+    thr = max(0.50, min(0.44 * med, 0.56 * p75))
     raw = [(a, b + 1) for a, b in _runs(sm > thr)]
     gap = int(round(min_pause * fps)); merged = []
     for a, b in raw:
@@ -205,4 +205,91 @@ def raw_motion_curve(video_path, fps=FPS):
     tend = i / vf
     grid = np.arange(1, max(2, int(round(tend * fps))) + 1, dtype=np.float32) / fps
     v = np.interp(grid, np.asarray(ts, np.float32), np.asarray(vals, np.float32), left=0.0, right=0.0)
-    return _smooth(v)
+    return _smooth(v, 3)
+
+
+def _split_by_valley(sm, a, b, min_len_f, max_len_f):
+    res = []
+    while b - a > max_len_f:
+        need = max(1, int(round(min_len_f * 0.5)))
+        lo = a + need; hi = b - need
+        if hi <= lo:
+            break
+        i0 = max(0, lo - 1); i1 = min(len(sm) - 1, hi - 2)
+        if i1 <= i0:
+            mid = (a + b) // 2
+        else:
+            mid = i0 + 1 + int(np.argmin(sm[i0:i1 + 1]))
+        if mid <= a + need:
+            mid = (a + b) // 2
+        res.append((a, mid)); a = mid
+    res.append((a, b))
+    return res
+
+
+def _clause_segments(sm, T, fps=FPS, min_pause=0.08, long_pause=0.28, min_burst=0.12, min_len=0.8, max_len=4.5, max_segments=16):
+    """Shared clause-level segmentation from a motion curve (comma pauses split too)."""
+    sm = np.asarray(sm, dtype=np.float32)
+    if T < 8 or len(sm) < 4:
+        return [(0, T)]
+    med = float(np.median(sm)); p75 = float(np.percentile(sm, 75))
+    if med < 0.3:
+        return [(0, T)]
+    thr = max(0.35, min(0.42 * med, 0.55 * p75))
+    runs = [(a, b + 1) for a, b in _runs(sm > thr)]
+    pf = max(1, int(round(min_pause * fps))); lf = max(pf + 1, int(round(long_pause * fps)))
+    ml = int(round(min_len * fps)); mx = int(round(max_len * fps)); pad = max(1, int(round(0.04 * fps)))
+    bl = max(1, int(round(min_burst * fps)))
+    groups = []; cur = None
+    for a, b in runs:
+        if b - a < 2:
+            continue
+        if cur is None:
+            cur = [a, b]; continue
+        gap = a - cur[1]; dur = cur[1] - cur[0]
+        if gap >= lf or (gap >= pf and dur >= ml) or (b - cur[0] > mx and gap >= 2):
+            groups.append(tuple(cur)); cur = [a, b]
+        else:
+            cur[1] = b
+    if cur is not None:
+        groups.append(tuple(cur))
+    if not groups:
+        return [(0, T)]
+    merged = []
+    for a, b in groups:
+        if b - a < bl and merged and a - merged[-1][1] <= lf:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b)); continue
+        merged.append((a, b))
+    outg = []; i = 0; short_f = max(bl, int(ml * 0.4))
+    while i < len(merged):
+        a, b = merged[i]
+        if b - a < short_f and i + 1 < len(merged) and merged[i + 1][0] - b <= lf:
+            outg.append((a, merged[i + 1][1])); i += 2; continue
+        outg.append((a, b)); i += 1
+    segs = [(max(0, a - pad), min(T, b + pad)) for a, b in outg]
+    res = []
+    for a, b in segs:
+        if res and a < res[-1][1]:
+            a = res[-1][1]  # 不去合并相邻片段（避免把刚切开的逗号停顿又并回去），只裁掉重叠
+        if b > a:
+            res.append((a, b))
+    final = []
+    for a, b in res:
+        final.extend(_split_by_valley(sm, a, b, ml, mx))
+    min_keep = int(round(max(0.3, min_burst * 2) * fps))
+    final = [(a, b) for a, b in final if b - a >= min_keep] or [(0, T)]
+    while len(final) > max_segments:
+        _, i = min((final[i + 1][0] - final[i][1], i) for i in range(len(final) - 1))
+        final[i] = (final[i][0], final[i + 1][1]); del final[i + 1]
+    return final
+
+
+def segment_mouth(mouth, fps=FPS, min_pause=0.08, long_pause=0.28, min_burst=0.12, min_len=0.8, max_len=4.5, max_segments=16):
+    T = int(len(mouth))
+    if T < 8:
+        return [(0, T)]
+    return _clause_segments(motion_curve(mouth), T, fps, min_pause, long_pause, min_burst, min_len, max_len, max_segments)
+
+
+def segments_from_curve(sm, T, fps=FPS, min_pause=0.08, long_pause=0.28, min_burst=0.12, min_len=0.8, max_len=4.5, max_segments=16):
+    return _clause_segments(sm, T, fps, min_pause, long_pause, min_burst, min_len, max_len, max_segments)

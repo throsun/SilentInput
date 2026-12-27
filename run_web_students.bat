@@ -1,8 +1,9 @@
 @echo off
 rem ---------------------------------------------------------------
 rem  SilentInput : web test with the three distilled students
-rem  student = baseline, student_viseme = viseme-adapted,
-rem  student_nasal = front/back-nasal-adapted
+rem  student_v5 = char clause-trained (v5b),
+rem  student_syllable = VALLR-style syllable + pinyin->hanzi LM (v6b),
+rem  student_nasal = front/back-nasal-adapted (v4b)
 rem ---------------------------------------------------------------
 chcp 936 >nul
 setlocal
@@ -16,23 +17,23 @@ if not exist "%PY%" (
   pause
   exit /b 1
 )
-if not exist "%DATA%\student\student-v2b.pt" (
+if not exist "%DATA%\student\student-v5b-best.pt" (
   echo [ERROR] student checkpoints missing under %DATA%\student
   pause
   exit /b 1
 )
 
 echo ==========================================================
-echo  SilentInput - student mode (baseline / viseme / nasal)
+echo  SilentInput - student mode (v5b char / v6b syllable / v4b nasal)
 echo  URL: http://127.0.0.1:%PORT%/
-echo  页面下拉框可切换：学生基线 / 视位适配 / 前后鼻音适配
-echo  注意：学生模型跨说话人准确率仍低（1%%-4%%），仅作对比测试
+echo  页面下拉框可切换：字级分句版 v5b / 音节版 v6b(拼音->汉字LM) / 鼻音版 v4b
+echo  注意：学生模型跨说话人字准仍低（约2%%-4%%），线上请以教师模式为主
 echo  关闭本窗口或按 Ctrl+C 即可停止服务
 echo ==========================================================
 
 start "" /b cmd /c "timeout /t 4 /nobreak >nul & start http://127.0.0.1:%PORT%/"
 cd /d "%REPO%"
-"%PY%" "%REPO%\test\web_server.py" --port %PORT% --students student=%DATA%\student\student-v2b.pt student_viseme=%DATA%\student\student-v3b.pt student_nasal=%DATA%\student\student-v4b.pt
+"%PY%" "%REPO%\test\web_server.py" --port %PORT% --students student_v5=%DATA%\student\student-v5b-best.pt student_syllable=%DATA%\student\student-v6b-best.pt student_nasal=%DATA%\student\student-v4b-best.pt
 echo.
 echo [server stopped]
 pause

@@ -13,8 +13,10 @@ from engine_path import DATA, REPO
 sys.path.insert(0, str(REPO / "research"))
 import compare
 import distill
+import syllable_lm as slm
 from cache_mouths import load_index
-from cnvsr import load_tokens
+from cnvsr import VOCAB_SIZE, load_tokens
+from prior import NGramPrior
 from setup_models import CHECKPOINTS
 
 
@@ -22,16 +24,17 @@ def build_model(ckpt_path, device="cpu"):
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
     dilations = tuple(int(x) for x in str(cfg.get("dilations", "1,2,4,8,16")).split(","))
-    model = distill.LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations)
+    model = distill.LipStudent(cfg.get("width", 1.0), cfg.get("dim", 256), dilations,
+                               vocab=cfg.get("vocab_size", VOCAB_SIZE))
     model.load_state_dict(ck["state_dict"])
     model.to(device).eval()
     return model, ck
 
 
 @torch.inference_mode()
-def predict(model, rows, tokens, device="cpu", batch_size=8):
+def predict(model, rows, tokens, device="cpu", batch_size=8, table=None, converter=None, lm_beam=16, lm_topk=10):
     model.eval()
-    hyps = {}
+    hyps, syl_hyps = {}, {}
     times = {}
     order = sorted(range(len(rows)), key=lambda i: np.load(rows[i]["npy"], mmap_mode="r").shape[0])
     for s in range(0, len(order), batch_size):
@@ -49,9 +52,16 @@ def predict(model, rows, tokens, device="cpu", batch_size=8):
         elapsed = (time.perf_counter() - t0) * 1000
         for j, i in enumerate(idx):
             ids = distill.decode_greedy(logp[j, :t_lens[j]].float().cpu())
-            hyps[i] = "".join(tokens[k] for k in ids)
+            if table is not None and converter is not None:
+                sy = [table["syllables"][k - 1] for k in ids if 1 <= k <= table["n"]]
+                syl_hyps[i] = sy
+                hyps[i] = converter.decode(sy, beam=lm_beam, topk=lm_topk)
+            else:
+                hyps[i] = "".join(tokens[k] for k in ids)
             times[i] = elapsed / len(batch)
-    return [hyps[i] for i in range(len(rows))], [times[i] for i in range(len(rows))]
+    if table is not None and converter is not None:
+        return [hyps[i] for i in range(len(rows))], [syl_hyps[i] for i in range(len(rows))], [times[i] for i in range(len(rows))]
+    return [hyps[i] for i in range(len(rows))], None, [times[i] for i in range(len(rows))]
 
 
 def edit_distance(a, b):
@@ -86,9 +96,15 @@ def main():
     if args.limit:
         rows = rows[: args.limit]
     model, ck = build_model(args.ckpt, device)
+    cfg = ck.get("config") or {}
+    table = converter = None
+    if cfg.get("arch") == "syllable":
+        table = slm.build_table(tokens, DATA / "student" / "syllable_table.json")
+        prior = NGramPrior.load(DATA / "prior" / "zh.ngram.json.gz")
+        converter = slm.PinyinConverter(prior, tokens, cache_path=DATA / "prior" / "pinyin_candidates.json")
     nparams = sum(p.numel() for p in model.parameters())
     t0 = time.time()
-    hyps, per_ms = predict(model, rows, tokens, device)
+    hyps, syl_hyps, per_ms = predict(model, rows, tokens, device, table=table, converter=converter)
     refs = [r["text"] for r in rows]
     entries = [([h], [h], False, max(ms, 0.01)) for h, ms in zip(hyps, per_ms)]
     report = compare.report(refs, entries)
@@ -97,6 +113,11 @@ def main():
     report["folder"] = args.folder
     report["params"] = nparams
     report["eval_seconds"] = round(time.time() - t0, 1)
+    if syl_hyps is not None:
+        ref_syl = [[slm.char_syllable(c) or "" for c in r] for r in refs]
+        se = sum(edit_distance(a, b) for a, b in zip(ref_syl, syl_hyps))
+        sc = sum(len(a) for a in ref_syl)
+        report["syllable_cer_percent"] = round(se * 100 / max(sc, 1), 2)
     report["examples"] = [{"ref": r, "hyp": h} for r, h in list(zip(refs, hyps))[: args.examples]]
     groups = {}
     for row, ref, hyp in zip(rows, refs, hyps):

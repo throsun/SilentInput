@@ -18,6 +18,7 @@ from engine_path import DATA
 from cache_mouths import CACHE, load_index
 from cnvsr import VOCAB_SIZE, WIDTH, load_tokens
 from setup_models import CHECKPOINTS
+import syllable_lm as slm
 
 STUDENT_DIR = DATA / "student"
 
@@ -104,21 +105,34 @@ class LipStudent(nn.Module):
 
 
 # ---------------------------------------------------------------- data
-def load_rows(folder_name, tokens):
+def load_rows(folder_name, tokens, table=None):
+    """Load cached samples; subtitle text is REQUIRED (empty-text rows are dropped)."""
     index = load_index(folder_name)
     if index is None:
         raise SystemExit(f"missing cache index for {folder_name}; run cache_mouths.py")
     lookup = {c: i for i, c in enumerate(tokens) if 2 <= i < len(tokens) - 1}
+    tok2syl = table["tok2syl"] if table is not None else None
     rows = []
+    dropped = 0
     for r in index:
+        text = (r.get("text") or "").strip()
+        if not text:
+            dropped += 1
+            continue
         stem = Path(r["file"]).stem
         tpath = CACHE / folder_name / "teacher" / f"{stem}.npy"
         if not tpath.is_file():
             raise SystemExit(f"missing teacher cache {tpath}; run cache_teacher.py")
-        if any(c not in lookup for c in r["text"]):
+        if any(c not in lookup for c in text):
+            dropped += 1
             continue
-        rows.append({"stem": stem, "mouth": r["npy"], "text": r["text"], "teacher": str(tpath),
-                     "ids": [lookup[c] for c in r["text"]]})
+        if tok2syl is not None:
+            ids = [tok2syl[lookup[c]] for c in text]
+        else:
+            ids = [lookup[c] for c in text]
+        rows.append({"stem": stem, "mouth": r["npy"], "text": text, "teacher": str(tpath), "ids": ids})
+    if dropped:
+        print(f"[{folder_name}] dropped {dropped} rows without usable subtitle text", flush=True)
     return rows
 
 
@@ -160,6 +174,31 @@ def collate(batch, augment=False, rng=None, speed_aug=False):
     return xs, ys, mask, labels
 
 
+def augment_frames(xs, mask, args, rng, device):
+    """VALLR-style augs on GPU: random pixel-patch masking + multi-scale/multi-angle affine."""
+    b = xs.shape[0]
+    for i in range(b):
+        t = int(mask[i].sum().item())
+        if t <= 4:
+            continue
+        if args.aug_prob > 0 and rng.random() < args.aug_prob:
+            ang = math.radians(float(rng.uniform(-args.angle, args.angle)))
+            sc = float(rng.uniform(1.0 - args.scale_range, 1.0 + args.scale_range))
+            tx, ty = float(rng.uniform(-args.shift, args.shift)), float(rng.uniform(-args.shift, args.shift))
+            ca, sa = math.cos(ang) * sc, math.sin(ang) * sc
+            theta = torch.tensor([[ca, -sa, tx], [sa, ca, ty]], dtype=xs.dtype, device=device).unsqueeze(0).expand(t, 2, 3)
+            grid = F.affine_grid(theta, (t, 1, xs.shape[2], xs.shape[3]), align_corners=False)
+            xi = xs[i, :t].view(t, 1, xs.shape[2], xs.shape[3])
+            xs[i, :t] = F.grid_sample(xi, grid, mode="bilinear", padding_mode="border", align_corners=False).view(t, xs.shape[2], xs.shape[3])
+        if args.pixel_mask > 0 and rng.random() < args.mask_prob:
+            g = torch.rand(8, 8, device=device) >= args.pixel_mask
+            if not bool(g.any()):
+                g[0, 0] = True
+            pm = g.float().repeat_interleave(11, 0).repeat_interleave(11, 1)
+            xs[i, :t] = xs[i, :t] * pm
+    return xs
+
+
 def decode_greedy(logp):
     """logp: [T, V] -> token id list (collapse repeats, drop blank/unk)."""
     ids = logp.argmax(-1)
@@ -196,11 +235,11 @@ def cer_stats(refs, hyps):
 
 
 @torch.inference_mode()
-def evaluate(model, rows, tokens, device, batch_size=4):
+def evaluate(model, rows, tokens, device, batch_size=4, table=None, converter=None, lm_beam=16, lm_topk=10):
     model.eval()
     if device != "cpu":
         torch.cuda.empty_cache()
-    hyps = []
+    hyps, syl_hyps = [], []
     order = sorted(range(len(rows)), key=lambda i: np.load(rows[i]["mouth"], mmap_mode="r").shape[0])
     for s in range(0, len(order), batch_size):
         idx = order[s:s + batch_size]
@@ -209,10 +248,18 @@ def evaluate(model, rows, tokens, device, batch_size=4):
         for j, i in enumerate(idx):
             t = np.load(rows[i]["mouth"], mmap_mode="r").shape[0]
             ids = decode_greedy(logp[j, :t].float().cpu())
-            hyps.append("".join(tokens[k] for k in ids))
+            if table is not None and converter is not None:
+                sy = [table["syllables"][k - 1] for k in ids if 1 <= k <= table["n"]]
+                syl_hyps.append(sy)
+                hyps.append(converter.decode(sy, beam=lm_beam, topk=lm_topk))
+            else:
+                hyps.append("".join(tokens[k] for k in ids))
         del logp, xs
     out = {i: hyps[j] for j, i in enumerate(order)}
-    return [out[i] for i in range(len(rows))]
+    if table is not None and converter is not None:
+        sout = {i: syl_hyps[j] for j, i in enumerate(order)}
+        return [out[i] for i in range(len(rows))], [sout[i] for i in range(len(rows))]
+    return [out[i] for i in range(len(rows))], None
 
 
 @torch.inference_mode()
@@ -243,6 +290,19 @@ def main():
     cli.add_argument("--temp", type=float, default=1.0)
     cli.add_argument("--train-folder-name", default="video_train")
     cli.add_argument("--eval-folder-name", default="video_eval")
+    cli.add_argument("--arch", choices=["char", "syllable"], default="char",
+                     help="char=4470汉字直接CTC；syllable=VALLR式拼音音节中间序列(398类)+拼音→汉字轻量LM")
+    cli.add_argument("--replay-folder-name", default="", help="回放域缓存目录（如原CNVSR风格 video_train_ms_old）")
+    cli.add_argument("--replay-ratio", type=float, default=0.0, help="每轮训练样本中回放域占比（如0.3）")
+    cli.add_argument("--pixel-mask", type=float, default=0.0, help="VALLR式随机像素块掩码比例（0关闭，如0.35）")
+    cli.add_argument("--mask-prob", type=float, default=0.5)
+    cli.add_argument("--aug-prob", type=float, default=0.0, help="多尺度/多角度仿射增广应用概率")
+    cli.add_argument("--scale-range", type=float, default=0.12)
+    cli.add_argument("--angle", type=float, default=8.0)
+    cli.add_argument("--shift", type=float, default=0.04)
+    cli.add_argument("--lm-beam", type=int, default=16)
+    cli.add_argument("--lm-topk", type=int, default=10)
+    cli.add_argument("--init-ckpt", type=Path, default=None, help="从已有检查点继续训练（如加训轮次）")
     cli.add_argument("--viseme-smooth", type=float, default=0.0, help="视位模糊适配：把教师非blank分布在同视位组内平滑的比例 ε")
     cli.add_argument("--viseme-weight", type=float, default=0.0, help="视位模糊适配：额外视位组级分布 CE 权重（组由声母视位归类）")
     cli.add_argument("--nasal-smooth", type=float, default=0.0)
@@ -254,12 +314,32 @@ def main():
     cli.add_argument("--eval-every", type=int, default=5)
     cli.add_argument("--workers", type=int, default=0)
     args = cli.parse_args()
+    if args.init_ckpt is not None:
+        args.init_ckpt = str(args.init_ckpt)
     torch.manual_seed(args.seed); np.random.seed(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu")
     tokens = load_tokens(CHECKPOINTS / "char_units.txt")
-    train_rows = load_rows(args.train_folder_name, tokens)
-    eval_rows = load_rows(args.eval_folder_name, tokens)
-    print(f"train={len(train_rows)} eval={len(eval_rows)} device={device} tokens={len(tokens)}", flush=True)
+    table = converter = None
+    teacher_map = None
+    if args.arch == "syllable":
+        table = slm.build_table(tokens, DATA / "student" / "syllable_table.json")
+        args.vocab_size = table["n"] + 1
+        teacher_map = slm.teacher_class_map(tokens, table).to(device)
+        from prior import NGramPrior
+        prior = NGramPrior.load(DATA / "prior" / "zh.ngram.json.gz")
+        converter = slm.PinyinConverter(prior, tokens, cache_path=DATA / "prior" / "pinyin_candidates.json")
+        print(f"syllable arch: n_syllables={table['n']} vocab={args.vocab_size} lm_cands={len(converter.cands)}", flush=True)
+    else:
+        args.vocab_size = VOCAB_SIZE
+    train_rows = []
+    for _f in [x.strip() for x in args.train_folder_name.split(",") if x.strip()]:
+        train_rows += load_rows(_f, tokens, table)
+    eval_rows = load_rows(args.eval_folder_name, tokens, table)
+    replay_rows = []
+    if args.replay_folder_name and args.replay_ratio > 0:
+        replay_rows = load_rows(args.replay_folder_name, tokens, table)
+    print(f"train={len(train_rows)} replay={len(replay_rows)} eval={len(eval_rows)} device={device} "
+          f"tokens={len(tokens)} arch={args.arch} vocab={args.vocab_size}", flush=True)
     group_cfg = []
     if args.viseme_smooth > 0 or args.viseme_weight > 0:
         from pypinyin import Style, lazy_pinyin
@@ -305,7 +385,14 @@ def main():
         group_cfg.append(("nasal", nb.to(device), size, args.nasal_smooth, args.nasal_weight))
         print(f"nasal pairs={pairs} groups={extra+1}", flush=True)
     dilations = tuple(int(x) for x in args.dilations.split(","))
-    model = LipStudent(args.width, args.dim, dilations).to(device)
+    model = LipStudent(args.width, args.dim, dilations, vocab=args.vocab_size).to(device)
+    if args.init_ckpt is not None:
+        ck0 = torch.load(str(args.init_ckpt), map_location="cpu", weights_only=False)
+        model.load_state_dict(ck0["state_dict"])
+        print(f"init from {args.init_ckpt} (epoch {ck0.get('epoch')})", flush=True)
+    if table is not None:
+        syl_valid = teacher_map >= 0
+        syl_tgt = teacher_map[syl_valid]  # 0-based syllable ids among teacher non-blank classes
     nparams = sum(p.numel() for p in model.parameters())
     print(f"student params={nparams/1e6:.2f}M fp32={nparams*4/1e6:.1f}MB int8={nparams/1e6:.1f}MB", flush=True)
 
@@ -316,7 +403,8 @@ def main():
     print(f"teacher eval {time.time()-t0:.1f}s", flush=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    steps_per_epoch = math.ceil(len(train_rows) / args.batch_size)
+    n_rep_est = int(round(len(train_rows) * args.replay_ratio / max(1e-6, 1.0 - args.replay_ratio))) if (replay_rows and 0 < args.replay_ratio < 1) else 0
+    steps_per_epoch = math.ceil((len(train_rows) + n_rep_est) / args.batch_size)
     warmup = max(1, steps_per_epoch // 2)
     total_steps = steps_per_epoch * args.epochs
 
@@ -335,16 +423,22 @@ def main():
     step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
-        order = list(rng.permutation(len(train_rows)))
-        order.sort(key=lambda i: np.load(train_rows[i]["mouth"], mmap_mode="r").shape[0])
-        ids_shuffled = order[:]
-        batches = [ids_shuffled[s:s + args.batch_size] for s in range(0, len(ids_shuffled), args.batch_size)]
+        n_rep = int(round(len(train_rows) * args.replay_ratio / max(1e-6, 1.0 - args.replay_ratio))) if (replay_rows and 0 < args.replay_ratio < 1) else 0
+        epoch_rows = [train_rows[i] for i in rng.permutation(len(train_rows))]
+        if n_rep:
+            rep_idx = rng.integers(0, len(replay_rows), size=n_rep)
+            epoch_rows += [replay_rows[i] for i in rep_idx]
+        order = list(range(len(epoch_rows)))
+        order.sort(key=lambda i: np.load(epoch_rows[i]["mouth"], mmap_mode="r").shape[0])
+        batches = [order[s:s + args.batch_size] for s in range(0, len(order), args.batch_size)]
         rng.shuffle(batches)
         agg = {"loss": 0.0, "ctc": 0.0, "kd": 0.0, "bce": 0.0, "vis": 0.0, "n": 0}
         for idxs in batches:
-            batch = [train_rows[i] for i in idxs]
+            batch = [epoch_rows[i] for i in idxs]
             xs, ys, mask, labels = collate(batch, args.augment, rng, args.speed_aug)
             xs, ys, mask = xs.to(device), ys.to(device), mask.to(device)
+            if args.pixel_mask > 0 or args.aug_prob > 0:
+                xs = augment_frames(xs, mask, args, rng, device)
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
             logp = model(xs)  # [B,T,V]
@@ -364,10 +458,18 @@ def main():
             # frame-level distillation on the NON-BLANK character distribution:
             # a full-vocab KL lets the always-dominant blank class collapse the student to all-blank.
             T = args.temp
-            tp = F.softmax(ys[..., 1:].float() / T, dim=-1)
-            log_sp = F.log_softmax(logp[..., 1:] / T, dim=-1)
             vloss = torch.zeros((), device=device)
-            for gname, ids_g, size_g, sm, wt in group_cfg:
+            if table is not None:
+                # 教师 4467 汉字分布 -> 398 音节分布（VALLR 式中间序列蒸馏）
+                p_t = F.softmax(ys[..., 1:].float() / T, dim=-1)
+                tp = torch.zeros(*p_t.shape[:-1], table["n"], device=device)
+                tp.index_add_(-1, syl_tgt, p_t[..., syl_valid])
+                tp = tp / tp.sum(-1, keepdim=True).clamp_min(1e-8)
+                log_sp = F.log_softmax(logp[..., 1:] / T, dim=-1)
+            else:
+                tp = F.softmax(ys[..., 1:].float() / T, dim=-1)
+                log_sp = F.log_softmax(logp[..., 1:] / T, dim=-1)
+            for gname, ids_g, size_g, sm, wt in (group_cfg if table is None else []):
                 t_g = torch.zeros(*tp.shape[:-1], int(size_g.numel()), device=device)
                 t_g.index_add_(-1, ids_g, tp)
                 if sm > 0:
@@ -407,9 +509,14 @@ def main():
             t0 = time.time()
             eval_model = _copy.deepcopy(model)
             eval_model.to("cpu").eval()
-            hyps = evaluate(eval_model, eval_rows, tokens, "cpu", batch_size=8)
+            hyps, syl_h = evaluate(eval_model, eval_rows, tokens, "cpu", batch_size=4, table=table, converter=converter, lm_beam=args.lm_beam, lm_topk=args.lm_topk)
             del eval_model
             stats = cer_stats(refs, hyps)
+            if syl_h is not None:
+                ref_syl = [[slm.char_syllable(c) or "" for c in r] for r in refs]
+                se = sum(edit_distance(a, b) for a, b in zip(ref_syl, syl_h))
+                sc = sum(len(a) for a in ref_syl)
+                stats["syllable_cer_percent"] = round(se * 100 / max(sc, 1), 2)
             msg["eval"] = stats
             msg["examples"] = [{"ref": r, "hyp": h} for r, h in list(zip(refs, hyps))[:5]]
             msg["eval_s"] = round(time.time() - t0, 1)
