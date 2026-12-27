@@ -11,7 +11,7 @@ set "PORT=17890"
 
 if not exist "%PY%" (
   echo [ERROR] python env not found: %PY%
-  echo See "2. »·¾³°²×°" in C:\git\silentinput-data\INSTALL_AND_USAGE.md
+  echo See "2. çŽ¯å¢ƒå®‰è£…" in C:\git\silentinput-data\INSTALL_AND_USAGE.md
   pause
   exit /b 1
 )
@@ -19,8 +19,8 @@ if not exist "%PY%" (
 echo ==========================================================
 echo  SilentInput - teacher mode (CNVSR-284M, accuracy ~60.97%%)
 echo  URL: http://127.0.0.1:%PORT%/
-echo  ÓÃ·¨£º¿ªÆôÉãÏñÍ· - Â¼ 15 ÃëÒÔÄÚÎÞÉùÖÐÎÄ - ¿´ºòÑ¡Óë×Ö´íÂÊ
-echo  ¹Ø±Õ±¾´°¿Ú»ò°´ Ctrl+C ¼´¿ÉÍ£Ö¹·þÎñ
+echo  ç”¨æ³•ï¼šå¼€å¯æ‘„åƒå¤´ - å½• 15 ç§’ä»¥å†…æ— å£°ä¸­æ–‡ - çœ‹å€™é€‰ä¸Žå­—é”™çŽ‡
+echo  å…³é—­æœ¬çª—å£æˆ–æŒ‰ Ctrl+C å³å¯åœæ­¢æœåŠ¡
 echo ==========================================================
 
 start "" /b cmd /c "timeout /t 4 /nobreak >nul & start http://127.0.0.1:%PORT%/"

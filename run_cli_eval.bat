@@ -16,7 +16,7 @@ if not exist "%PY%" (
 
 set "VIDEO=%~1"
 if "%VIDEO%"=="" (
-  set /p "VIDEO=ÇëÊäÈëÊÓÆµÎÄ¼şÂ·¾¶(¿ÉÖ±½ÓÍÏÈë±¾´°¿Úºó»Ø³µ): "
+  set /p "VIDEO=è¯·è¾“å…¥è§†é¢‘æ–‡ä»¶è·¯å¾„(å¯ç›´æ¥æ‹–å…¥æœ¬çª—å£åå›è½¦): "
 )
 if not exist "%VIDEO%" (
   echo [ERROR] file not found: %VIDEO%
@@ -24,11 +24,11 @@ if not exist "%VIDEO%" (
   exit /b 1
 )
 
-set /p "REF=ÇëÊäÈë²Î¿¼ºº×Ö(ÓÃÓÚËã×Ö´íÂÊ£¬Ö±½Ó»Ø³µÌø¹ı): "
+set /p "REF=è¯·è¾“å…¥å‚è€ƒæ±‰å­—(ç”¨äºç®—å­—é”™ç‡ï¼Œç›´æ¥å›è½¦è·³è¿‡): "
 
 cd /d "%REPO%"
 if "%REF%"=="" (
-  "%PY%" "%REPO%\test\silent_input.py" --video "%VIDEO%" --text "²âÊÔ"
+  "%PY%" "%REPO%\test\silent_input.py" --video "%VIDEO%" --text "æµ‹è¯•"
 ) else (
   "%PY%" "%REPO%\test\silent_input.py" --video "%VIDEO%" --text "%REF%"
 )
