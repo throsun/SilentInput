@@ -281,6 +281,7 @@ def main():
     cli.add_argument("--dilations", default="1,2,4,8,16")
     cli.add_argument("--epochs", type=int, default=30)
     cli.add_argument("--batch-size", type=int, default=8)
+    cli.add_argument("--max-batch-frames", type=int, default=640, help="单批补零后总帧数上限（8GB 显存防 OOM）")
     cli.add_argument("--lr", type=float, default=1e-3)
     cli.add_argument("--min-lr", type=float, default=1e-5)
     cli.add_argument("--weight-decay", type=float, default=1e-4)
@@ -428,9 +429,18 @@ def main():
         if n_rep:
             rep_idx = rng.integers(0, len(replay_rows), size=n_rep)
             epoch_rows += [replay_rows[i] for i in rep_idx]
-        order = list(range(len(epoch_rows)))
-        order.sort(key=lambda i: np.load(epoch_rows[i]["mouth"], mmap_mode="r").shape[0])
-        batches = [order[s:s + args.batch_size] for s in range(0, len(order), args.batch_size)]
+        lens = [int(np.load(epoch_rows[i]["mouth"], mmap_mode="r").shape[0]) for i in range(len(epoch_rows))]
+        order = sorted(range(len(epoch_rows)), key=lambda i: lens[i])
+        # 按"补零后总帧数"上限动态组批：长片段（多句 440 帧）不会和多个长片段挤进同一 batch 导致 CUDA OOM
+        batches, cur, cur_max = [], [], 0
+        for i in order:
+            t = lens[i]
+            nmax = max(cur_max, t)
+            if cur and (len(cur) >= args.batch_size or (len(cur) + 1) * nmax > args.max_batch_frames):
+                batches.append(cur); cur, cur_max = [], 0; nmax = t
+            cur.append(i); cur_max = nmax
+        if cur:
+            batches.append(cur)
         rng.shuffle(batches)
         agg = {"loss": 0.0, "ctc": 0.0, "kd": 0.0, "bce": 0.0, "vis": 0.0, "n": 0}
         for idxs in batches:

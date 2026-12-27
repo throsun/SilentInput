@@ -73,6 +73,7 @@ class Server(ThreadingHTTPServer):
 
 def main():
     cli = argparse.ArgumentParser(); cli.add_argument("--port", type=int, default=8000); cli.add_argument("--with-qwen", action="store_true")
+    cli.add_argument("--adapt", type=Path, default=None, help="教师前端适配权重 safetensors（可选；默认冻结教师）")
     cli.add_argument("--student-ckpt", type=Path, default=None, help="用蒸馏学生检查点做网页推理（替换 284M 教师）")
     cli.add_argument("--students", nargs="*", default=None, help="多模型选项：key=ckpt 路径，例如 student=... student_viseme=... student_nasal=...")
     args = cli.parse_args()
@@ -100,7 +101,7 @@ def main():
             STATE["prior"] = prior
         print(f"mode=student models={list(students.keys())}", flush=True)
     else:
-        model, lm = reader.load("cpu")
+        model, lm = reader.load("cpu", adapt=args.adapt)
         if not args.with_qwen: lm = None
         prior = NGramPrior.load(PRIOR_PATH) if PRIOR_PATH.is_file() else None
         STATE.update(model=model, lm=lm, prior=prior, students=None)

@@ -28,7 +28,9 @@ def recognize(model, lm, prior, mouth, config, strength, weight):
     elif config == "prior": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight)
     elif config == "prior_pinyin": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength)
     elif config == "prior_homophone": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, homophone=True)
-    elif config == "prior_full": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength, homophone=True)
+    elif config == "prior_viseme": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, viseme=True)
+    elif config == "prior_nasal": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, nasal=True)
+    elif config == "prior_full": out = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength, homophone=True, viseme=True, nasal=True)
     else: raise ValueError(config)
     return (*out, (perf_counter() - start) * 1000)
 

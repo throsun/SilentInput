@@ -50,9 +50,10 @@ def clause_clips(refined_lines, curve, max_sec=5.0, max_chars=24):
 def worker(task):
     """Audio-VAD + subtitle-line clause cutting (no full-video face scan: keeps many videos feasible)."""
     if isinstance(task, (tuple, list)):
-        bvid, raw_dir = task
+        bvid, raw_dir = task[0], task[1]
+        max_clauses = int(task[2]) if len(task) > 2 else 36
     else:
-        bvid, raw_dir = task, str(RAW)
+        bvid, raw_dir, max_clauses = task, str(RAW), 36
     raw = Path(raw_dir)
     video = raw / f"{bvid}.mp4"
     srt = raw / f"{bvid}.ai-zh.srt"
@@ -83,7 +84,7 @@ def worker(task):
         ws = max(0.0, s - 0.08); we = e + 0.10
         if 0.55 <= we - ws <= 5.4 and 1 <= len(han) <= 24:
             clips.append((ws, we, han))
-        if len(clips) >= 36:
+        if len(clips) >= max_clauses:
             break
     if not clips:
         return bvid, {"rejected": True, "reason": "no_clause_clips"}, "REJECT-NOLABEL", round(time.time() - t0, 1)
@@ -104,6 +105,7 @@ def main():
     cli.add_argument("--jobs", type=int, default=4)
     cli.add_argument("--bvids", nargs="*", default=None)
     cli.add_argument("--raw-dir", default=str(RAW), help="素材目录；女生备份可传 raw_female_backup")
+    cli.add_argument("--max-clauses", type=int, default=36)
     args = cli.parse_args()
     out = DATA / args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -121,7 +123,7 @@ def main():
     t0 = time.time()
     results = []
     with mp.Pool(args.jobs) as pool:
-        for res in pool.imap_unordered(worker, [(b, str(raw_dir)) for b in bvids]):
+        for res in pool.imap_unordered(worker, [(b, str(raw_dir), int(args.max_clauses)) for b in bvids]):
             results.append(res)
             print(f"[clause] {res[0]} {res[2]} {(res[1] or {}).get('profile', '')} ({res[3]}s)", flush=True)
     manifest_path = out / "score.json"

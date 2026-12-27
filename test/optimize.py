@@ -89,6 +89,31 @@ def expand_viseme(paths, tokens, scorer=None, *, top_k=3, max_total=24, max_cand
     return _expand(paths, tokens, _viseme_table(tuple(tokens)), scorer, top_k=top_k, max_total=max_total, max_candidates=max_candidates)
 
 
+@lru_cache(maxsize=8)
+def _nasal_table(tokens_key):
+    """同声母 + 前后鼻音可合并韵母的候选字（an/ang, en/eng, in/ing, ian/iang, uan/uang 等）。"""
+    from pypinyin import Style, lazy_pinyin
+    pairs = [("an", "ang"), ("en", "eng"), ("in", "ing"), ("ian", "iang"), ("uan", "uang"), ("un", "ong"), ("vn", "iong")]
+    fmap = {}
+    for a, b in pairs:
+        fmap[a] = (a, b); fmap[b] = (a, b)
+    groups, info = {}, {}
+    for i in range(2, len(tokens_key) - 1):
+        c = tokens_key[i]
+        try:
+            init = lazy_pinyin(c, style=Style.INITIALS, strict=False)[0]
+            fin = lazy_pinyin(c, style=Style.FINALS, strict=False)[0]
+        except Exception:
+            continue
+        key = (init, tuple(fmap.get(fin, (fin,))))
+        groups.setdefault(key, []).append(i); info[i] = key
+    return {i: tuple(groups[k]) for i, k in info.items()}
+
+
+def expand_nasal(paths, tokens, scorer=None, *, top_k=4, max_total=24, max_candidates=150):
+    return _expand(paths, tokens, _nasal_table(tuple(tokens)), scorer, top_k=top_k, max_total=max_total, max_candidates=max_candidates)
+
+
 def select(paths, tokens, *, prior=None, prior_weight=0.5, context=None, cancel=None):
     if cancel is not None and cancel.is_set(): raise InterruptedError
     if not paths or not paths[0].ids: return [], [], False
@@ -108,9 +133,10 @@ def select(paths, tokens, *, prior=None, prior_weight=0.5, context=None, cancel=
 
 
 def read(model, mouth, context=None, cancel=None, *, prior=None, prior_weight=0.5,
-         pinyin_strength=0.0, homophone=False, viseme=False, top_k=6, max_total=24, **kwargs):
+         pinyin_strength=0.0, homophone=False, viseme=False, nasal=False, top_k=6, max_total=24, **kwargs):
     paths = visual(model, mouth, cancel, pinyin_strength=pinyin_strength, **kwargs)
     scorer = _prior_scorer(prior) if prior is not None else (_qwen_scorer(context) if context is not None else None)
     if viseme: paths = expand_viseme(paths, model.tokens, scorer, top_k=top_k, max_total=max_total)
+    if nasal: paths = expand_nasal(paths, model.tokens, scorer, top_k=top_k, max_total=max_total)
     if homophone: paths = expand_homophones(paths, model.tokens, scorer, top_k=top_k, max_total=max_total)
     return select(paths, model.tokens, prior=prior, prior_weight=prior_weight, context=context, cancel=cancel)

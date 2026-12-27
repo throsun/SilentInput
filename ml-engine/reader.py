@@ -17,7 +17,7 @@ from setup_models import ASSETS, CAUSAL, CHECKPOINTS, MODEL, verified
 from spatial_prefix import crops
 
 
-def load(device="auto"):
+def load(device="auto", adapt=None):
     cv2.setNumThreads(2)
     torch.set_num_threads(3)
     if device == "auto":
@@ -26,6 +26,11 @@ def load(device="auto"):
         if not verified(CHECKPOINTS / name, ASSETS[name][0]):
             raise FileNotFoundError("Missing visual assets. See README.md.")
     model = CNVSR(CHECKPOINTS / MODEL, CHECKPOINTS / "char_units.txt", device)
+    if adapt:
+        from safetensors.torch import load_file
+        for name, tensor in load_file(str(adapt)).items():
+            if name in model.w and tensor.shape == model.w[name].shape:
+                model.w[name] = tensor.to(model.device)
     context = SentenceScorer(device) if CAUSAL.is_dir() else None
     return model, context
 

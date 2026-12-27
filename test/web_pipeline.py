@@ -13,8 +13,8 @@ import distill, optimize, preprocess, reader
 from engine_path import DATA
 from web_segment import FPS, raw_motion_curve, segment_mouth, segments_from_curve
 
-TEACHER_CONFIGS = ["visual", "prior", "prior_homophone", "prior_pinyin"]
-TIE_PREF = ["prior", "prior_homophone", "prior_pinyin", "visual"]
+TEACHER_CONFIGS = ["visual", "prior", "prior_homophone", "prior_pinyin", "prior_viseme", "prior_nasal"]
+TIE_PREF = ["prior", "prior_homophone", "prior_nasal", "prior_viseme", "prior_pinyin", "visual"]
 GAMMAS = [1.5, 2.0, 2.5]
 CALIB_PATH = DATA / "web_calibration.json"
 
@@ -94,9 +94,13 @@ def decode(state, config, mouth, strength=0.5, weight=0.5):
         ch, po, us = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, pinyin_strength=strength)
     elif config == "prior_homophone":
         ch, po, us = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, homophone=True)
+    elif config == "prior_viseme":
+        ch, po, us = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, viseme=True)
+    elif config == "prior_nasal":
+        ch, po, us = optimize.read(model, mouth, None, prior=prior, prior_weight=weight, nasal=True)
     elif config == "prior_full":
         ch, po, us = optimize.read(model, mouth, None, prior=prior, prior_weight=weight,
-                                   pinyin_strength=strength, homophone=True)
+                                   pinyin_strength=strength, homophone=True, viseme=True, nasal=True)
     else:
         raise ValueError(f"unknown config {config}")
     return list(ch), list(po), bool(us), config
